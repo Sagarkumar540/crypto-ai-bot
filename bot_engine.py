@@ -23,9 +23,8 @@ USD_INR_RATE = float(os.environ.get("USD_INR_RATE", "86.0"))
 DELTA_BASE_URL = "https://api.india.delta.exchange"
 BINANCE_BASE_URL = "https://api.binance.com"
 
-# Persistent HTTP Session for faster & reliable API calls
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/3.0"})
+HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/4.0"})
 
 # Delta Exchange India Real Fee Structure
 MAKER_FEE_RATE = 0.0002          # 0.02% LIMIT_MAKER (Post-Only Entry / TP)
@@ -33,15 +32,14 @@ TAKER_FEE_RATE = 0.0005          # 0.05% MARKET (Stop-Loss / Emergency Exit)
 GST_RATE = 0.18                  # 18% GST on Exchange Fees
 SLIPPAGE_BUFFER = 0.0003         # 0.03% Slippage Buffer on Market Exits
 
-# Lifetime Protection & Self-Scaling Parameters (NO DAILY TRADE CAP!)
+# Lifetime Safety, Diversification & Self-Scaling Constants (NO DAILY TRADE CAP!)
+MAX_FLEET_BOTS = 15              # Hard Cap: 1 Coin = 1 Bot across Top 15 Liquid Pairs
 SL_COOLDOWN_MINUTES = 15         # Anti-revenge cooldown ONLY after a Stop-Loss
-BOT_DAILY_CIRCUIT_LOSS_PCT = 3.0 # Pause bot 12h ONLY if daily realized loss >= 3%
+BOT_DAILY_CIRCUIT_LOSS_PCT = 3.0 # 12h pause ONLY if daily realized loss >= 3%
 CIRCUIT_PAUSE_HOURS = 12
 SURVIVAL_DRAWDOWN_PCT = 10.0     # Cut risk to 0.5% until 50% of drawdown recovers
 ZOMBIE_HOURS = 36                # Close stagnant trade after 36h
-MAX_SAFE_LEVERAGE = 5            # Hard cap (Liquidation always >= 3x SL distance)
 MAX_SAME_DIR_EXPOSURE = 0.50     # Anti-Crash 50% Combined Fleet Margin Cap
-VAULT_PROFIT_SHARE = 0.25        # 25% of every net profit locked in Safe Vault
 SURVIVAL_MIN_BALANCE = 150.0     # Below ₹150 -> Bot marked DEAD
 MAX_CYCLE_SECONDS = 210          # Hard stop at 3.5 mins (zero cron overlap risk)
 
@@ -53,7 +51,62 @@ FALLBACK_COINS = [
 
 
 # ==============================================================================
-# 2. RETRY-SAFE & SCHEMA-SAFE DATABASE HELPERS
+# 2. CAPITAL-ADAPTIVE 4-TIER ENGINE (AUTO-SCALES UP & DOWN WITH BALANCE)
+# ==============================================================================
+def get_capital_tier(balance, fleet_full=False):
+    """
+    Dynamically adapts risk, leverage, spread filter, liquidity depth, vault lock,
+    and TWAP order splitting as a bot's capital grows or shrinks.
+    """
+    if balance >= 100000:
+        tier = {
+            "name": "WHALE",
+            "base_risk_pct": 0.75,
+            "max_leverage": 2,
+            "max_spread_pct": 0.08,
+            "vault_share": 0.45,
+            "pool_depth": 8,
+            "split_chunks": 3
+        }
+    elif balance >= 25000:
+        tier = {
+            "name": "PRO",
+            "base_risk_pct": 1.00,
+            "max_leverage": 2,
+            "max_spread_pct": 0.10,
+            "vault_share": 0.35,
+            "pool_depth": 10,
+            "split_chunks": 2
+        }
+    elif balance >= 2500:
+        tier = {
+            "name": "GROWTH",
+            "base_risk_pct": 1.25,
+            "max_leverage": 3,
+            "max_spread_pct": 0.12,
+            "vault_share": 0.30,
+            "pool_depth": 15,
+            "split_chunks": 1
+        }
+    else:
+        tier = {
+            "name": "MICRO",
+            "base_risk_pct": 1.50,
+            "max_leverage": 3,
+            "max_spread_pct": 0.15,
+            "vault_share": 0.25,
+            "pool_depth": 15,
+            "split_chunks": 1
+        }
+
+    # Once all 15 coins have 1 specialist bot, stop spawning and send +10% extra profit to Safe Vault
+    if fleet_full:
+        tier["vault_share"] = min(0.50, round(tier["vault_share"] + 0.10, 2))
+    return tier
+
+
+# ==============================================================================
+# 3. RETRY-SAFE & SCHEMA-SAFE DATABASE HELPERS
 # ==============================================================================
 def log_decision(payload):
     """Strict JSON Audit Log visible in GitHub Actions."""
@@ -132,7 +185,7 @@ def parse_memory(raw_mem):
 
 
 # ==============================================================================
-# 3. DELTA EXCHANGE REAL FEES & PRODUCTION LIVE EXECUTION BRIDGE
+# 4. DELTA EXCHANGE REAL FEES & PRODUCTION LIVE EXECUTION BRIDGE (TWAP READY)
 # ==============================================================================
 def calculate_net_pnl(notional_inr, pnl_pct, exit_is_maker=False):
     """Exact Delta Exchange India Net P&L after Maker/Taker fees, 18% GST & Slippage."""
@@ -169,58 +222,72 @@ def delta_signed_request(method, path, payload=None):
         return {"success": False, "error": str(e)}
 
 
-def send_delta_order(symbol, side, notional_inr, ticker_info=None, order_type="LIMIT_MAKER", price=None, sl_price=None, leverage=2):
+def send_delta_order(symbol, side, notional_inr, ticker_info=None, order_type="LIMIT_MAKER", price=None, sl_price=None, leverage=2, split_chunks=1):
     """
     Production Delta Exchange India Order Bridge:
-    - Sets isolated leverage via product endpoint when LIVE_TRADING=true
+    - Sets isolated leverage before entry
     - Uses Post-Only LIMIT_MAKER at best_bid/best_ask (avoids book-cross rejections)
+    - Uses TWAP order splitting for PRO/WHALE tiers (reduces large-order slippage)
     - Uses MARKET only for Stop-Loss / emergency exits
-    - Attaches native exchange-side bracket Stop-Loss (0.01s trigger)
     """
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
-        return {"success": True, "mode": "PAPER"}
+        return {"success": True, "mode": "PAPER", "filled_ratio": 1.0}
 
     t_info = ticker_info or {}
     product_id = t_info.get("product_id")
     ref_price = float(price or t_info.get("price") or 0)
     contract_val = float(t_info.get("contract_value") or 0)
 
-    # Calculate accurate contract size
     notional_usd = notional_inr / max(USD_INR_RATE, 1.0)
     if ref_price > 0 and contract_val > 0:
-        contracts = max(1, int(notional_usd / (ref_price * contract_val)))
+        total_contracts = max(1, int(notional_usd / (ref_price * contract_val)))
     else:
-        contracts = max(1, int(notional_inr / 100.0))
+        total_contracts = max(1, int(notional_inr / 100.0))
 
-    # Set Isolated Leverage on Delta product before entry
     if product_id and sl_price:
         delta_signed_request("POST", f"/v2/products/{product_id}/orders/leverage", {"leverage": str(leverage)})
 
-    payload = {
-        "product_symbol": symbol,
-        "size": contracts,
-        "side": side.lower(),
-        "order_type": "limit_order" if order_type == "LIMIT_MAKER" else "market_order"
-    }
+    # Only split when order is large enough to divide cleanly into chunks
+    chunks = split_chunks if (order_type == "LIMIT_MAKER" and split_chunks > 1 and total_contracts >= split_chunks * 2) else 1
+    chunk_size = max(1, total_contracts // chunks)
+    remainder = total_contracts - (chunk_size * chunks)
 
-    if order_type == "LIMIT_MAKER" and ref_price > 0:
-        if side.lower() == "buy":
-            maker_px = float(t_info.get("bid") or (ref_price * 0.9998))
-        else:
-            maker_px = float(t_info.get("ask") or (ref_price * 1.0002))
-        payload["limit_price"] = str(round(maker_px, 4))
-        payload["post_only"] = True
+    filled_contracts = 0
+    last_res = None
+    for i in range(chunks):
+        sz = chunk_size + (remainder if i == chunks - 1 else 0)
+        payload = {
+            "product_symbol": symbol,
+            "size": sz,
+            "side": side.lower(),
+            "order_type": "limit_order" if order_type == "LIMIT_MAKER" else "market_order"
+        }
+        if order_type == "LIMIT_MAKER" and ref_price > 0:
+            if side.lower() == "buy":
+                maker_px = float(t_info.get("bid") or (ref_price * 0.9998))
+            else:
+                maker_px = float(t_info.get("ask") or (ref_price * 1.0002))
+            payload["limit_price"] = str(round(maker_px, 4))
+            payload["post_only"] = True
 
-    if sl_price:
-        payload["bracket_stop_loss_price"] = str(round(sl_price, 4))
-        offset = 0.997 if side.lower() == "buy" else 1.003
-        payload["bracket_stop_loss_limit_price"] = str(round(sl_price * offset, 4))
+        if sl_price:
+            payload["bracket_stop_loss_price"] = str(round(sl_price, 4))
+            offset = 0.997 if side.lower() == "buy" else 1.003
+            payload["bracket_stop_loss_limit_price"] = str(round(sl_price * offset, 4))
 
-    return delta_signed_request("POST", "/v2/orders", payload)
+        last_res = delta_signed_request("POST", "/v2/orders", payload)
+        if last_res and last_res.get("success", False):
+            filled_contracts += sz
+        if chunks > 1 and i < chunks - 1:
+            time.sleep(1.2)
+
+    if filled_contracts > 0:
+        return {"success": True, "filled_ratio": filled_contracts / max(total_contracts, 1), "raw": last_res}
+    return last_res or {"success": False, "error": "Order rejected"}
 
 
 # ==============================================================================
-# 4. DYNAMIC TOP-15 LIQUID POOL & TECHNICAL INDICATORS
+# 5. DYNAMIC TOP-15 LIQUID POOL & TECHNICAL INDICATORS
 # ==============================================================================
 def fetch_live_market_snapshot():
     """
@@ -269,13 +336,12 @@ def fetch_live_market_snapshot():
                 candidates.append((vol_usd, sym))
 
         candidates.sort(reverse=True)
-        top_pairs = [sym for _, sym in candidates[:15]]
+        top_pairs = [sym for _, sym in candidates[:MAX_FLEET_BOTS]]
         if len(top_pairs) >= 5:
             return tickers, top_pairs
     except Exception as e:
         print(f"Delta snapshot fallback triggered: {e}")
 
-    # Automatic Binance Public API Fallback
     try:
         res = HTTP.get(f"{BINANCE_BASE_URL}/api/v3/ticker/24hr", timeout=7).json()
         candidates = []
@@ -307,10 +373,10 @@ def fetch_live_market_snapshot():
                 if pair in FALLBACK_COINS or (price > 0 and vol_usd > 50_000_000 and spread_pct <= 0.15):
                     candidates.append((vol_usd, pair))
         candidates.sort(reverse=True)
-        top_pairs = [sym for _, sym in candidates[:15]] or FALLBACK_COINS[:15]
+        top_pairs = [sym for _, sym in candidates[:MAX_FLEET_BOTS]] or FALLBACK_COINS[:MAX_FLEET_BOTS]
     except Exception as e:
         print(f"Binance snapshot error: {e}")
-        top_pairs = FALLBACK_COINS[:15]
+        top_pairs = FALLBACK_COINS[:MAX_FLEET_BOTS]
 
     return tickers, top_pairs
 
@@ -361,7 +427,6 @@ def get_candles(pair, resolution, count=48):
 
 
 def compute_ema(values, period):
-    """True Exponential Moving Average for accurate trend & pullback detection."""
     if not values:
         return 0.0
     if len(values) < period:
@@ -396,7 +461,7 @@ def compute_rsi(closes, period=14):
 
 
 # ==============================================================================
-# 5. BLACK-SWAN GUARD, REGIME CLASSIFIER, 10-PT CONFLUENCE & SELF-EVOLUTION
+# 6. BLACK-SWAN GUARD, REGIME CLASSIFIER, 10-PT CONFLUENCE & SELF-EVOLUTION
 # ==============================================================================
 def analyze_pair(pair, ticker_info):
     """
@@ -424,7 +489,6 @@ def analyze_pair(pair, ticker_info):
     if candle_move_pct > 8.0:
         return {"emergency": True, "reason": f"Black-Swan 5m move {candle_move_pct:.2f}% > 8%"}
 
-    # --- HTF Analysis (1H + Synthetic 4H) ---
     closes_1h = [c["close"] for c in c1h]
     ema9_1h = compute_ema(closes_1h, 9)
     ema21_1h = compute_ema(closes_1h, 21)
@@ -441,7 +505,6 @@ def analyze_pair(pair, ticker_info):
     else:
         htf_bias = "Neutral"
 
-    # --- LTF Analysis (5m) ---
     closes = [c["close"] for c in c5m]
     highs = [c["high"] for c in c5m]
     lows = [c["low"] for c in c5m]
@@ -461,7 +524,6 @@ def analyze_pair(pair, ticker_info):
     swing_high = max(highs[-16:-1])
     swing_low = min(lows[-16:-1])
 
-    # Institutional Liquidity Sweep / Stop-Hunt Trap Detection
     body = abs(latest["close"] - latest["open"]) or (price * 0.0002)
     upper_wick = latest["high"] - max(latest["open"], latest["close"])
     lower_wick = min(latest["open"], latest["close"]) - latest["low"]
@@ -469,7 +531,6 @@ def analyze_pair(pair, ticker_info):
     bearish_sweep = (latest["high"] > swing_high and latest["close"] < swing_high and upper_wick > 1.8 * body and vol_ratio >= 1.3)
     bullish_sweep = (latest["low"] < swing_low and latest["close"] > swing_low and lower_wick > 1.8 * body and vol_ratio >= 1.3)
 
-    # Funding Rate Guard (Delta % per 8h; extreme > 0.08%)
     funding_rate = ticker_info.get("funding_rate", 0.0)
     extreme_long_funding = funding_rate > 0.08
     extreme_short_funding = funding_rate < -0.08
@@ -501,12 +562,13 @@ def analyze_pair(pair, ticker_info):
         "funding_rate": funding_rate,
         "extreme_long_funding": extreme_long_funding,
         "extreme_short_funding": extreme_short_funding,
-        "spread_pct": spread_pct
+        "spread_pct": spread_pct,
+        "volume_usd": ticker_info.get("volume", 0.0)
     }
 
 
 def get_evolution_setup(evo_mem, regime):
-    default = {"pnls": [], "weight": 1.0, "risk_pct": 1.0, "pf": 1.5, "win_rate": 50.0}
+    default = {"pnls": [], "weight": 1.0, "risk_mult": 1.0, "pf": 1.5, "win_rate": 50.0}
     raw = evo_mem.get(regime)
     data = dict(raw) if isinstance(raw, dict) else dict(default)
     for k, v in default.items():
@@ -531,25 +593,21 @@ def record_evolution_trade(evo_mem, regime, net_pnl):
 
     if len(pnls) >= 20:
         if pf < 1.25:
-            setup["weight"] = 0.5      # Auto-Prune: 50% score weight
-            setup["risk_pct"] = 0.25   # Micro-risk testing until PF > 1.5
+            setup["weight"] = 0.5
+            setup["risk_mult"] = 0.25   # Micro-risk testing until PF > 1.5
         elif pf > 1.8:
-            setup["weight"] = 1.0      # Auto-Boost: Full 1.5% risk
-            setup["risk_pct"] = 1.5
+            setup["weight"] = 1.0
+            setup["risk_mult"] = 1.20   # Boosted allocation (scaled cleanly to Capital Tier)
         elif pf >= 1.5:
-            setup["weight"] = 1.0      # Recovered to Standard
-            setup["risk_pct"] = 1.0
+            setup["weight"] = 1.0
+            setup["risk_mult"] = 1.00
 
     evo_mem[regime] = setup
     return evo_mem
 
 
 def update_survival_state(evo_mem, new_balance, new_ath):
-    """
-    True Drawdown Guard:
-    - Enters SURVIVAL (0.5% risk) when equity drops >= 10% from ATH.
-    - Stays in SURVIVAL until at least 50% of the drawdown is recovered.
-    """
+    """Enters SURVIVAL (0.5% risk) at >= 10% drawdown; exits only after 50% recovery."""
     state = evo_mem.get("_survival")
     if not isinstance(state, dict):
         state = {"active": False, "trough": new_balance}
@@ -570,11 +628,13 @@ def update_survival_state(evo_mem, new_balance, new_ath):
     return evo_mem
 
 
-def evaluate_entry_signal(data, evo_mem):
+def evaluate_entry_signal(data, evo_mem, tier):
     """
-    10-Point Confluence Scoring + 4x Fee Clearance + Funding Rate Guard.
-    Executes immediately when Score >= 7.
+    10-Point Confluence Scoring + Capital-Tier Spread Guard + 4x Fee Clearance + Funding Guard.
     """
+    if data["spread_pct"] > tier["max_spread_pct"]:
+        return None
+
     regime = data["regime"]
     htf_bias = data["htf_bias"]
     price = data["price"]
@@ -645,20 +705,19 @@ def evaluate_entry_signal(data, evo_mem):
     if not direction:
         return None
 
-    # Funding Rate Guard
     if direction == "LONG" and data["extreme_long_funding"]:
         return None
     if direction == "SHORT" and data["extreme_short_funding"]:
         return None
 
-    # Dynamic ATR Stop-Loss (Bounded between 0.9% and 3.0%)
+    # Dynamic ATR Stop-Loss (Bounded 0.9% - 3.0%)
     atr_mult = 2.0 if regime == "High_Volatility" else 1.5
     sl_dist_pct = max(0.009, min((atr * atr_mult) / price, 0.030))
 
     if direction == "LONG":
         sl_price = price * (1.0 - sl_dist_pct)
-        tp1_price = price * (1.0 + sl_dist_pct * 1.5)   # 1:1.5 R:R (Book 40%)
-        tp2_price = price * (1.0 + sl_dist_pct * 2.5)   # 1:2.5 R:R (Book 30%)
+        tp1_price = price * (1.0 + sl_dist_pct * 1.5)
+        tp2_price = price * (1.0 + sl_dist_pct * 2.5)
     else:
         sl_price = price * (1.0 + sl_dist_pct)
         tp1_price = price * (1.0 - sl_dist_pct * 1.5)
@@ -670,7 +729,6 @@ def evaluate_entry_signal(data, evo_mem):
     if tp1_profit_pct < (4.0 * round_trip_cost_pct):
         return None
 
-    # Net Risk-to-Reward (40% @ 1.5R + 30% @ 2.5R + 30% @ 3.5R runner = 2.40R gross)
     avg_gross_r = (0.40 * 1.5) + (0.30 * 2.5) + (0.30 * 3.5)
     net_rr = round(((avg_gross_r * sl_dist_pct * 100.0) - round_trip_cost_pct) / (sl_dist_pct * 100.0 + round_trip_cost_pct), 2)
     rr_pts = 2.0 if net_rr >= 2.0 else 0.0
@@ -679,9 +737,11 @@ def evaluate_entry_signal(data, evo_mem):
     if total_score < 7.0:
         return None
 
-    # Dynamic Leverage Cap: Liquidation (~90% / lev) always >= 3x further than SL
+    # Capital-Tier Leverage Cap + Liquidation >= 3x SL safety rule
     max_lev_for_sl = int(0.90 / (3.0 * sl_dist_pct))
-    leverage = max(1, min(max_lev_for_sl, MAX_SAFE_LEVERAGE))
+    leverage = max(1, min(max_lev_for_sl, tier["max_leverage"]))
+
+    tier_risk_pct = round(min(1.50, tier["base_risk_pct"] * setup_evo["risk_mult"]), 2)
 
     return {
         "direction": direction,
@@ -695,24 +755,32 @@ def evaluate_entry_signal(data, evo_mem):
         "sl_dist_pct": sl_dist_pct,
         "leverage": leverage,
         "net_rr": net_rr,
-        "evo_risk_pct": setup_evo["risk_pct"],
-        "reason": f"{', '.join(reason_parts)} | Score {total_score}/10 | Net R:R 1:{net_rr} | Funding {data['funding_rate']:.4f}%"
+        "tier_risk_pct": tier_risk_pct,
+        "reason": f"[{tier['name']}] {', '.join(reason_parts)} | Score {total_score}/10 | Net R:R 1:{net_rr}"
     }
 
 
 # ==============================================================================
-# 6. TRADE MANAGEMENT: PARTIAL SCALING OUT, BREAKEVEN, ATR TRAIL & ZOMBIE EXIT
+# 7. STRICT 1-COIN-1-BOT FLEET HELPERS & TRADE MANAGEMENT
 # ==============================================================================
-def pick_unused_liquid_pair(all_bots, top_pairs):
-    used = {b.get("pair") for b in all_bots if b.get("status") not in ("DEAD", "PAUSED")}
-    for p in top_pairs:
+def pick_strictly_unused_pair(all_bots, top_pairs, pool_depth=MAX_FLEET_BOTS):
+    """
+    Strict 1-Coin = 1-Bot Enforcer:
+    Returns an unused liquid pair ONLY if total alive bots < MAX_FLEET_BOTS.
+    Returns None once all 15 coins are occupied (triggers Auto-Compounding mode).
+    """
+    alive = [b for b in all_bots if b.get("status") not in ("DEAD", "PAUSED")]
+    if len(alive) >= MAX_FLEET_BOTS:
+        return None
+    used = {b.get("pair") for b in alive}
+    for p in top_pairs[:pool_depth]:
         if p not in used:
             return p
-    counts = {p: 0 for p in top_pairs}
-    for b in all_bots:
-        if b.get("status") not in ("DEAD", "PAUSED") and b.get("pair") in counts:
-            counts[b["pair"]] += 1
-    return min(counts, key=counts.get)
+    return None
+
+
+def is_fleet_full(all_bots, top_pairs):
+    return pick_strictly_unused_pair(all_bots, top_pairs, MAX_FLEET_BOTS) is None
 
 
 def get_bot_daily_pnl():
@@ -726,7 +794,7 @@ def get_bot_daily_pnl():
     return bot_daily_pnl
 
 
-def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, reason_label, bot_daily_pnl, is_zombie=False):
+def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, reason_label, bot_daily_pnl, active_trade_pairs, is_zombie=False):
     name = bot["name"]
     pair = bot["pair"]
     direction = bot.get("direction") or "LONG"
@@ -742,6 +810,9 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
     ath_balance = max(float(bot.get("ath_balance") or 0), balance, initial_cap)
     evo_mem = parse_memory(bot.get("evolution_memory"))
 
+    fleet_full = is_fleet_full(all_bots, top_pairs)
+    tier = get_capital_tier(balance, fleet_full=fleet_full)
+
     chunk_notional = full_notional * (remaining_pct / 100.0)
     net_pnl, charges = calculate_net_pnl(chunk_notional, pnl_pct, exit_is_maker=is_zombie)
 
@@ -750,7 +821,7 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
     send_delta_order(pair, close_side, chunk_notional, ticker_info=tickers.get(pair), order_type=order_type, price=exit_price)
 
     if net_pnl > 0:
-        vault_cut = round(net_pnl * VAULT_PROFIT_SHARE, 2)
+        vault_cut = round(net_pnl * tier["vault_share"], 2)
         bot_cut = round(net_pnl - vault_cut, 2)
         new_withdrawable = round(withdrawable + vault_cut, 2)
         new_balance = round(balance + bot_cut, 2)
@@ -759,15 +830,12 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
         new_withdrawable = withdrawable
         new_balance = round(balance + net_pnl, 2)
         new_xp = max(xp - 1, -5)
-        # Anti-Revenge Cooldown timestamp ONLY on Stop-Loss
         evo_mem["_last_sl_time"] = datetime.now(timezone.utc).isoformat()
 
-    # Exact Cumulative Profit (Never loses track after Child Bot spawns)
     total_profit = round(old_profit + net_pnl, 2)
     new_ath = max(ath_balance, new_balance)
     evo_mem = record_evolution_trade(evo_mem, active_regime, net_pnl)
 
-    # Update live daily P&L in memory & check 3% Daily Circuit Breaker
     bot_daily_pnl[name] = bot_daily_pnl.get(name, 0.0) + net_pnl
     daily_loss_pct = (-bot_daily_pnl[name] / max(balance, 1.0)) * 100.0 if bot_daily_pnl[name] < 0 else 0.0
 
@@ -781,26 +849,25 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
         new_status = "SCANNING"
 
     side_label = f"{direction} -> CLOSE"
-    status_text = f"{reason_label} ({pnl_pct:+.2f}% | Fee ₹{charges})"
+    status_text = f"{reason_label} ({pnl_pct:+.2f}% | Fee ₹{charges} | {tier['name']})"
     safe_insert_trade(name, pair, side_label, entry_price, exit_price, net_pnl, charges, status_text)
 
-    # Hybrid Spawn Trigger: max(₹500, +25% of base capital) + 20% Reserve Vault Lock
+    # Strict 1-Coin = 1-Bot Spawn Check: Spawns ONLY if an unused liquid coin exists (< 15 bots)
     spawn_target = max(500.0, round(initial_cap * 0.25, 2))
     spawned = False
-    if new_balance >= (initial_cap + spawn_target) and new_status != "DEAD":
+    unused_pair = pick_strictly_unused_pair(all_bots, top_pairs, MAX_FLEET_BOTS)
+    if unused_pair and new_balance >= (initial_cap + spawn_target) and new_status != "DEAD":
         reserve_lock = round(spawn_target * 0.20, 2)
         child_cap = round(spawn_target - reserve_lock, 2) if spawn_target > 500 else 500.0
         total_deduction = round(child_cap + reserve_lock, 2)
         if (new_balance - total_deduction) >= SURVIVAL_MIN_BALANCE:
-            child_pair = pick_unused_liquid_pair(all_bots, top_pairs)
-            child_name = f"{name.split(' (')[0]} Child ({child_pair})"
+            child_name = f"{name.split(' (')[0]} Child ({unused_pair})"
             new_balance = round(new_balance - total_deduction, 2)
             new_withdrawable = round(new_withdrawable + reserve_lock, 2)
-            # Adjust ATH proportionally so spawning NEVER triggers false Survival Mode
             new_ath = max(new_balance, round(new_ath - total_deduction, 2))
             safe_insert_bot(all_bots, {
                 "name": child_name,
-                "pair": child_pair,
+                "pair": unused_pair,
                 "initial_capital": child_cap,
                 "balance": child_cap,
                 "ath_balance": child_cap,
@@ -819,6 +886,7 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
 
     evo_mem = update_survival_state(evo_mem, new_balance, new_ath)
     in_survival = bool((evo_mem.get("_survival") or {}).get("active", False))
+    active_trade_pairs.discard(pair)
 
     safe_update_bot(bot, {
         "in_trade": False,
@@ -846,6 +914,7 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
         "bot_id": f"BOT_{bot['id']}",
         "exchange": "Delta_Exchange",
         "margin_mode": "ISOLATED",
+        "capital_tier": tier["name"],
         "risk_mode": "SURVIVAL" if in_survival else "STANDARD",
         "market_regime": active_regime,
         "htf_bias": "Neutral",
@@ -861,11 +930,11 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exit_price, pnl_pct, r
         "trailing_stop_percent": 30,
         "position_size_percent": remaining_pct,
         "estimated_net_rr": 0,
-        "reasoning": f"Closed {name} {direction} | {status_text} | Spawned: {spawned}"
+        "reasoning": f"Closed {name} {direction} | {status_text} | Spawned: {spawned} | FleetFull: {fleet_full}"
     })
 
 
-def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_daily_pnl):
+def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_daily_pnl, active_trade_pairs):
     """
     Manages 1:1R Breakeven (+fees), TP1 (40% @ 1:1.5R), TP2 (30% @ 1:2.5R),
     Dynamic ATR Trailing Stop (30% runner), and 36h Zombie Trade Killer.
@@ -889,7 +958,9 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_dail
     full_notional = float(bot.get("trade_size_inr") or (balance * 0.85))
     entry_dt = parse_iso_utc(bot.get("entry_time"))
 
-    # Auto-initialize levels for legacy open trades
+    fleet_full = is_fleet_full(all_bots, top_pairs)
+    tier = get_capital_tier(balance, fleet_full=fleet_full)
+
     if sl_price <= 0:
         sl_price = entry_price * (0.984 if direction == "LONG" else 1.016)
     if tp1_price <= 0:
@@ -906,14 +977,14 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_dail
     sl_hit = (price <= sl_price) if direction == "LONG" else (price >= sl_price)
     if sl_hit or remaining_pct <= 0:
         label = "ATR Trailing Profit Lock" if pnl_pct > 0 else "Stop-Loss"
-        finalize_full_exit(bot, all_bots, top_pairs, tickers, price, pnl_pct, label, bot_daily_pnl, is_zombie=False)
+        finalize_full_exit(bot, all_bots, top_pairs, tickers, price, pnl_pct, label, bot_daily_pnl, active_trade_pairs, is_zombie=False)
         return
 
     # 2. 36-Hour Zombie Trade Killer
     if entry_dt:
         hours_open = (datetime.now(timezone.utc) - entry_dt).total_seconds() / 3600.0
         if hours_open >= ZOMBIE_HOURS and (-0.5 <= pnl_pct <= 0.8):
-            finalize_full_exit(bot, all_bots, top_pairs, tickers, price, pnl_pct, "Zombie Exit (>36h)", bot_daily_pnl, is_zombie=True)
+            finalize_full_exit(bot, all_bots, top_pairs, tickers, price, pnl_pct, "Zombie Exit (>36h)", bot_daily_pnl, active_trade_pairs, is_zombie=True)
             return
 
     updates = {}
@@ -935,7 +1006,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_dail
         close_side = "sell" if direction == "LONG" else "buy"
         send_delta_order(bot["pair"], close_side, chunk_notional, ticker_info=tickers.get(bot["pair"]), order_type="LIMIT_MAKER", price=price)
 
-        vault_cut = round(max(net_pnl, 0) * VAULT_PROFIT_SHARE, 2)
+        vault_cut = round(max(net_pnl, 0) * tier["vault_share"], 2)
         balance = round(balance + (net_pnl - vault_cut), 2)
         withdrawable = round(withdrawable + vault_cut, 2)
         old_profit = round(old_profit + net_pnl, 2)
@@ -962,7 +1033,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_dail
         close_side = "sell" if direction == "LONG" else "buy"
         send_delta_order(bot["pair"], close_side, chunk_notional, ticker_info=tickers.get(bot["pair"]), order_type="LIMIT_MAKER", price=price)
 
-        vault_cut = round(max(net_pnl, 0) * VAULT_PROFIT_SHARE, 2)
+        vault_cut = round(max(net_pnl, 0) * tier["vault_share"], 2)
         balance = round(balance + (net_pnl - vault_cut), 2)
         withdrawable = round(withdrawable + vault_cut, 2)
         old_profit = round(old_profit + net_pnl, 2)
@@ -994,7 +1065,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, price, atr, bot_dail
 
 
 # ==============================================================================
-# 7. MAIN LIFETIME 24/7 ENGINE (UNLIMITED WINNING TRADES + 10s FAST TICK GUARD)
+# 8. MAIN LIFETIME 24/7 ENGINE (1-COIN-1-BOT + 4-TIER SCALING + 10s TICK GUARD)
 # ==============================================================================
 def run_cycle():
     cycle_start = time.monotonic()
@@ -1011,7 +1082,9 @@ def run_cycle():
     dynamic_api_delay = min(0.12 * num_active, 1.0)
     bot_daily_pnl = get_bot_daily_pnl()
 
-    # Track Isolated Margin Exposure (Not inflated leveraged notional) for 50% Correlation Cap
+    # Same-Coin Active Trade Lock: Never allow 2 bots to trade the same coin simultaneously
+    active_trade_pairs = {b["pair"] for b in active_bots if b.get("in_trade") and b.get("pair")}
+
     total_fleet_capital = sum(float(b.get("balance") or 0) for b in active_bots) or 1000.0
     long_margin = sum(float(b.get("balance") or 0) * 0.85 for b in active_bots if b.get("in_trade") and (b.get("direction") or "LONG") == "LONG")
     short_margin = sum(float(b.get("balance") or 0) * 0.85 for b in active_bots if b.get("in_trade") and b.get("direction") == "SHORT")
@@ -1035,45 +1108,51 @@ def run_cycle():
             in_trade = bool(bot.get("in_trade"))
             evo_mem = parse_memory(bot.get("evolution_memory"))
 
-            # Survival Rule
             if balance < SURVIVAL_MIN_BALANCE and not in_trade:
                 safe_update_bot(bot, {"status": "DEAD"})
                 continue
 
-            # 12-Hour Daily Loss Circuit Breaker Cooldown
             pause_dt = parse_iso_utc(bot.get("pause_until"))
             if pause_dt and now_utc < pause_dt and not in_trade:
                 continue
 
-            # Lifetime Self-Healing: If assigned coin becomes delisted/illiquid while idle, migrate automatically
+            fleet_full = is_fleet_full(bots, top_pairs)
+            tier = get_capital_tier(balance, fleet_full=fleet_full)
             t_info = tickers.get(pair)
-            if not in_trade and (not t_info or t_info.get("price", 0) <= 0 or t_info.get("volume", 0) <= 0):
-                new_pair = pick_unused_liquid_pair(bots, top_pairs)
+
+            # Lifetime Self-Healing & Liquidity Upgrade (PRO/WHALE bots auto-upgrade to ultra-liquid coins when idle)
+            needs_migration = (not t_info or t_info.get("price", 0) <= 0 or t_info.get("volume", 0) <= 0)
+            low_liq_for_tier = (tier["name"] in ("PRO", "WHALE") and pair not in top_pairs[:tier["pool_depth"]])
+            if not in_trade and (needs_migration or low_liq_for_tier):
+                new_pair = pick_strictly_unused_pair(bots, top_pairs, tier["pool_depth"])
                 if new_pair and new_pair != pair:
                     safe_update_bot(bot, {"pair": new_pair})
                     pair = new_pair
                     t_info = tickers.get(pair)
 
-            # Cached Market Analysis (Protects API Limits even with 50+ bots)
             if pair not in analysis_cache:
                 analysis_cache[pair] = analyze_pair(pair, t_info)
                 time.sleep(dynamic_api_delay)
             data = analysis_cache[pair]
 
-            # Black-Swan & Sanity Guard
             if not data or data.get("emergency"):
                 log_decision({
                     "bot_id": f"BOT_{bot['id']}", "exchange": "Delta_Exchange", "margin_mode": "ISOLATED",
-                    "risk_mode": "STANDARD", "market_regime": "High_Volatility", "htf_bias": "Neutral",
-                    "confluence_score": 0, "action": "EMERGENCY_PAUSE", "order_type": "MARKET",
-                    "pair": pair, "timeframe": "5m", "leverage": 1, "entry_price": 0, "stop_loss": 0,
-                    "take_profit_levels": [], "trailing_stop_percent": 30, "position_size_percent": 0,
-                    "estimated_net_rr": 0, "reasoning": data.get("reason", "Feed error") if data else "No data"
+                    "capital_tier": tier["name"], "risk_mode": "STANDARD", "market_regime": "High_Volatility",
+                    "htf_bias": "Neutral", "confluence_score": 0, "action": "EMERGENCY_PAUSE",
+                    "order_type": "MARKET", "pair": pair, "timeframe": "5m", "leverage": 1,
+                    "entry_price": 0, "stop_loss": 0, "take_profit_levels": [], "trailing_stop_percent": 30,
+                    "position_size_percent": 0, "estimated_net_rr": 0,
+                    "reasoning": data.get("reason", "Feed error") if data else "No data"
                 })
                 continue
 
             if in_trade:
-                manage_open_position(bot, bots, top_pairs, tickers, data["price"], data["atr"], bot_daily_pnl)
+                manage_open_position(bot, bots, top_pairs, tickers, data["price"], data["atr"], bot_daily_pnl, active_trade_pairs)
+                continue
+
+            # SAME-COIN ACTIVE TRADE LOCK (Prevents Delta Exchange position merge & duplicate SL wipes)
+            if pair in active_trade_pairs:
                 continue
 
             # Anti-Revenge 15-Minute Cooldown ONLY after a Stop-Loss (Winning bots have ZERO cooldown!)
@@ -1081,43 +1160,53 @@ def run_cycle():
             if last_sl_dt and (now_utc - last_sl_dt).total_seconds() < (SL_COOLDOWN_MINUTES * 60):
                 continue
 
-            # PRIORITY 2: UNLIMITED WINNING ENTRY SCANNING (No Daily Trade Cap!)
-            signal = evaluate_entry_signal(data, evo_mem)
+            signal = evaluate_entry_signal(data, evo_mem, tier)
             if not signal:
                 continue
 
-            # True Survival Mode Check (10% Drawdown -> 0.5% risk until 50% drawdown recovered)
+            # True Survival Mode Check (10% Drawdown -> 0.5% risk until 50% recovery)
             evo_mem = update_survival_state(evo_mem, balance, ath_balance)
             in_survival = bool((evo_mem.get("_survival") or {}).get("active", False))
             risk_mode = "SURVIVAL" if in_survival else "STANDARD"
-            risk_pct = 0.5 if in_survival else signal["evo_risk_pct"]
+            risk_pct = min(0.5, signal["tier_risk_pct"]) if in_survival else signal["tier_risk_pct"]
 
-            # Risk-Based Position Sizing (Cut 50% in High Volatility)
+            # Clean ATR Risk-Based Position Sizing (Never overrides Survival or High-Vol cuts)
             raw_notional = (balance * (risk_pct / 100.0)) / signal["sl_dist_pct"]
             if signal["regime"] == "High_Volatility":
                 raw_notional *= 0.5
+
             max_notional = balance * signal["leverage"] * 0.85
-            min_notional = balance * (0.25 if in_survival else 0.50)
-            notional_inr = round(max(min_notional, min(raw_notional, max_notional)), 2)
+            # Order-Book Liquidity Cap: Single trade never exceeds 0.25% of 24h pair volume
+            vol_usd = data.get("volume_usd", 0.0)
+            if vol_usd > 0:
+                liquidity_cap_inr = vol_usd * USD_INR_RATE * 0.0025
+                max_notional = min(max_notional, liquidity_cap_inr)
+
+            min_floor = min(balance * 0.20, 150.0)
+            notional_inr = round(max(min_floor, min(raw_notional, max_notional)), 2)
             est_margin = min(balance * 0.85, notional_inr / max(signal["leverage"], 1))
 
-            # Anti-Crash 50% Correlation Cap (On combined fleet margin when >= 2 active bots)
+            # Anti-Crash 50% Fleet Correlation Cap (On isolated margin when >= 2 active bots)
             if num_active >= 2:
                 if signal["direction"] == "LONG" and ((long_margin + est_margin) / total_fleet_capital) > MAX_SAME_DIR_EXPOSURE:
                     continue
                 if signal["direction"] == "SHORT" and ((short_margin + est_margin) / total_fleet_capital) > MAX_SAME_DIR_EXPOSURE:
                     continue
 
-            # Execute Order (ISOLATED + Post-Only LIMIT_MAKER + Native Exchange-Side SL)
+            # Execute Order (ISOLATED + Post-Only LIMIT_MAKER + TWAP Split for PRO/WHALE + Native SL)
             order_side = "buy" if signal["direction"] == "LONG" else "sell"
             order_res = send_delta_order(
                 pair, order_side, notional_inr, ticker_info=t_info,
                 order_type="LIMIT_MAKER", price=signal["entry_price"],
-                sl_price=signal["sl_price"], leverage=signal["leverage"]
+                sl_price=signal["sl_price"], leverage=signal["leverage"],
+                split_chunks=tier["split_chunks"]
             )
             if not order_res or not order_res.get("success", False):
                 print(f"[ORDER SKIPPED] {name} ({pair}) exchange response: {order_res}")
                 continue
+
+            filled_notional = round(notional_inr * float(order_res.get("filled_ratio", 1.0)), 2)
+            active_trade_pairs.add(pair)
 
             safe_update_bot(bot, {
                 "in_trade": True,
@@ -1131,7 +1220,7 @@ def run_cycle():
                 "tp1_hit": False,
                 "tp2_hit": False,
                 "remaining_pct": 100,
-                "trade_size_inr": notional_inr,
+                "trade_size_inr": filled_notional,
                 "active_regime": signal["regime"],
                 "entry_time": now_utc.isoformat(),
                 "ath_balance": ath_balance,
@@ -1147,6 +1236,7 @@ def run_cycle():
                 "bot_id": f"BOT_{bot['id']}",
                 "exchange": "Delta_Exchange",
                 "margin_mode": "ISOLATED",
+                "capital_tier": tier["name"],
                 "risk_mode": risk_mode,
                 "market_regime": signal["regime"],
                 "htf_bias": signal["htf_bias"],
@@ -1160,7 +1250,7 @@ def run_cycle():
                 "stop_loss": round(signal["sl_price"], 6),
                 "take_profit_levels": [round(signal["tp1_price"], 6), round(signal["tp2_price"], 6)],
                 "trailing_stop_percent": 30,
-                "position_size_percent": round((notional_inr / max(balance, 1.0)) * 100.0, 1),
+                "position_size_percent": round((filled_notional / max(balance, 1.0)) * 100.0, 1),
                 "estimated_net_rr": signal["net_rr"],
                 "reasoning": signal["reason"]
             })
@@ -1169,7 +1259,7 @@ def run_cycle():
             print(f"[ISOLATED BOT ERROR] {bot.get('name', 'Unknown')}: {bot_err}")
             continue
 
-    # ULTRA-FAST 10-SECOND LIVE TICK GUARD (Time-bounded to prevent cron overlap)
+    # ULTRA-FAST 10-SECOND LIVE TICK GUARD (Time-bounded at 3.5 mins to prevent cron overlap)
     while (time.monotonic() - cycle_start) < MAX_CYCLE_SECONDS:
         time.sleep(10)
         if (time.monotonic() - cycle_start) >= MAX_CYCLE_SECONDS:
@@ -1186,7 +1276,7 @@ def run_cycle():
                     if not t_info or t_info.get("price", 0) <= 0:
                         continue
                     cached_atr = (analysis_cache.get(bot["pair"]) or {}).get("atr", t_info["price"] * 0.008)
-                    manage_open_position(bot, bots, live_top, live_tickers, t_info["price"], cached_atr, bot_daily_pnl)
+                    manage_open_position(bot, bots, live_top, live_tickers, t_info["price"], cached_atr, bot_daily_pnl, active_trade_pairs)
                 except Exception as tick_err:
                     print(f"[TICK GUARD ERROR] {bot.get('name', 'Unknown')}: {tick_err}")
         except Exception as loop_err:
