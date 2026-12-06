@@ -26,8 +26,8 @@ LIVE_TRADING = os.environ.get("LIVE_TRADING", "false").lower() == "true"
 FALLBACK_USD_INR = float(os.environ.get("USD_INR_RATE", "86.0"))
 
 # Set MAX_CYCLE_SECONDS=30 in Secrets if keeping Private repo on 25m cron;
-# Default 285s for Public repo (logs masked) or 24/7 VPS.
-MAX_CYCLE_SECONDS = int(os.environ.get("MAX_CYCLE_SECONDS", "285"))
+# Default 3300s for Public repo (logs masked) or 24/7 VPS.
+MAX_CYCLE_SECONDS = int(os.environ.get("MAX_CYCLE_SECONDS", "3300"))
 MASK_LOGS = os.environ.get("MASK_LOGS", "true").lower() == "true"
 
 DELTA_BASE_URL = "https://api.india.delta.exchange"
@@ -1594,9 +1594,12 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
 # ==============================================================================
 # 9. MAIN LIFETIME 24/7 ENGINE (v8.0 MASTER AUDITED)
 # ==============================================================================
-def run_cycle():
+SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "300"))
+WS_DB_REFRESH_SECONDS = 30.0  # Keeps Supabase Free-Tier Egress safely under 2 GB/month
+
+
+def run_single_window(products_map, window_deadline):
     global LIVE_USD_INR
-    cycle_start = time.monotonic()
     LIVE_USD_INR = fetch_live_usd_inr()
 
     res = db_retry(lambda: supabase.table("bots").select("*").execute())
@@ -1605,7 +1608,6 @@ def run_cycle():
         print("No bots found in Supabase.")
         return
 
-    products_map = fetch_delta_products()
     tickers, top_pairs = fetch_live_market_snapshot(products_map)
     btc_guard = get_btc_leader_guard()
     real_available_inr = fetch_delta_available_inr()
@@ -1633,7 +1635,7 @@ def run_cycle():
     ordered_bots = sorted(active_bots, key=lambda b: 0 if b.get("in_trade") else 1)
 
     for bot in ordered_bots:
-        if (time.monotonic() - cycle_start) > max(15, MAX_CYCLE_SECONDS - 15):
+        if time.monotonic() >= (window_deadline - 10):
             break
 
         try:
@@ -1811,13 +1813,16 @@ def run_cycle():
             continue
 
     # ==========================================================================
-    # 0.1s REAL-TIME WEBSOCKET TICK WATCHER (Real Cached 15m ATR + Fresh State)
+    # 0.1s REAL-TIME WEBSOCKET TICK WATCHER UNTIL NEXT 5-MINUTE SCAN WINDOW
     # ==========================================================================
-    if (time.monotonic() - cycle_start) >= (MAX_CYCLE_SECONDS - 10):
+    if time.monotonic() >= (window_deadline - 5):
         return
 
     open_bots = [b for b in bots if b.get("in_trade") and b.get("status") not in ("PAUSED", "DEAD")]
     if not open_bots:
+        remaining = window_deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(remaining, SCAN_INTERVAL_SECONDS))
         return
 
     wanted_pairs = {b["pair"] for b in open_bots if b.get("pair")}
@@ -1826,18 +1831,21 @@ def run_cycle():
     last_live_sync = time.monotonic()
 
     try:
-        while (time.monotonic() - cycle_start) < MAX_CYCLE_SECONDS:
+        while time.monotonic() < window_deadline:
             if not open_bots:
-                break
+                remaining = window_deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(remaining, 15.0))
+                continue
 
-            if (time.monotonic() - last_db_refresh) >= 10.0:
+            if (time.monotonic() - last_db_refresh) >= WS_DB_REFRESH_SECONDS:
                 fresh_res = db_retry(lambda: supabase.table("bots").select("*").execute())
                 bots = fresh_res.data if fresh_res and fresh_res.data else bots
                 open_bots = [b for b in bots if b.get("in_trade") and b.get("status") not in ("PAUSED", "DEAD")]
                 active_trade_pairs = {b["pair"] for b in open_bots if b.get("pair")}
                 last_db_refresh = time.monotonic()
                 if not open_bots:
-                    break
+                    continue
 
             if LIVE_TRADING and (time.monotonic() - last_live_sync) >= 5.0:
                 for bot in list(open_bots):
@@ -1886,6 +1894,21 @@ def run_cycle():
     finally:
         if ws:
             ws.close()
+
+
+def run_cycle():
+    session_start = time.monotonic()
+    session_deadline = session_start + MAX_CYCLE_SECONDS
+    products_map = fetch_delta_products()
+
+    while time.monotonic() < (session_deadline - 15):
+        window_start = time.monotonic()
+        window_deadline = min(session_deadline, window_start + SCAN_INTERVAL_SECONDS)
+        try:
+            run_single_window(products_map, window_deadline)
+        except Exception as win_err:
+            print(f"[WINDOW ERROR] Retrying next window: {win_err}")
+            time.sleep(10)
 
 
 if __name__ == "__main__":
