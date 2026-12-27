@@ -1,4 +1,5 @@
 import os
+import re
 import ast
 import json
 import time
@@ -9,7 +10,8 @@ from supabase import create_client, Client
 
 # ==============================================================================
 # DELTA INDIA QUANT v9.3 PRO — AI PROFIT ALPHA, MACRO SHIELD & DAILY BUG HUNTER
-# - Multi-Key Gemini API Rotation (GEMINI_API_KEY_1 / _2 / _3 or GEMINI_API_KEYS)
+# - Auto-supports BOTH Google AI Studio (AIza...) & Vertex AI Express (AQ....) keys
+# - Multi-Key Gemini API Rotation (GEMINI_API_KEY_1 / _2 / _3 / GEMINI_API_KEY)
 # - Live Top-20 Delta India Perpetuals Momentum, OI & Funding-Squeeze Scanner
 # - Live Crypto News + Fear & Greed Macro Shield + Profit Directives
 #   (focus_pairs 1.20x boost, avoid_pairs trap shield, direction_bias, risk_scale)
@@ -57,29 +59,34 @@ VALID_BIASES = {"BULLISH", "BEARISH", "NEUTRAL"}
 
 
 def load_gemini_keys():
-    """Loads 1 to N Gemini API keys from GitHub Secrets with automatic deduplication."""
+    """Loads 1 to N Gemini API keys from GitHub Secrets (handles single or comma/newline separated keys)."""
     keys = []
-    for env_name in ("GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY"):
-        val = os.environ.get(env_name, "").strip()
-        if val and val not in keys:
-            keys.append(val)
-    multi = os.environ.get("GEMINI_API_KEYS", "").strip()
-    if multi:
-        for part in multi.split(","):
-            k = part.strip()
+    for env_name in (
+        "GEMINI_API_KEY_1",
+        "GEMINI_API_KEY_2",
+        "GEMINI_API_KEY_3",
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEYS",
+    ):
+        raw_val = os.environ.get(env_name, "").strip()
+        if not raw_val:
+            continue
+        for part in re.split(r"[\s,;]+", raw_val):
+            k = part.strip().strip('"').strip("'")
             if k and k not in keys:
                 keys.append(k)
     return keys
 
 
 def call_gemini_json(prompt, keys):
-    """Calls Gemini REST API with automatic multi-key + multi-model failover."""
+    """Calls Gemini REST API with automatic Vertex AI (AQ.) / AI Studio (AIza) detection + failover."""
     if not keys:
         return None, "No GEMINI_API_KEY configured in GitHub Secrets."
 
     last_err = "Unknown Gemini API error"
+    fence = "`" * 3
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.2,
             "responseMimeType": "application/json",
@@ -89,34 +96,45 @@ def call_gemini_json(prompt, keys):
 
     for model in GEMINI_MODELS:
         for idx, api_key in enumerate(keys, start=1):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            if api_key.startswith("AQ."):
+                url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}"
+                provider = "Vertex"
+            else:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+                provider = "AIStudio"
+
             try:
                 resp = HTTP.post(url, json=payload, timeout=50)
                 if resp.status_code == 200:
                     data = resp.json()
                     cands = data.get("candidates") or []
                     if not cands:
-                        last_err = f"{model} Key#{idx}: empty candidates"
+                        last_err = f"{model} {provider} Key#{idx}: empty candidates"
                         continue
                     parts = (cands[0].get("content") or {}).get("parts") or []
                     raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
                     if not raw_text:
-                        last_err = f"{model} Key#{idx}: empty text"
+                        last_err = f"{model} {provider} Key#{idx}: empty text"
                         continue
-                    if raw_text.startswith("```"):
+                    if raw_text.startswith(fence):
                         raw_text = raw_text.split("\n", 1)[-1]
-                        if raw_text.endswith("```"):
+                        if raw_text.endswith(fence):
                             raw_text = raw_text[:-3]
                     parsed = json.loads(raw_text.strip())
-                    return parsed, f"{model} (Key #{idx})"
+                    return parsed, f"{model} ({provider} Key #{idx})"
                 elif resp.status_code in (429, 403, 503):
-                    last_err = f"{model} Key#{idx}: HTTP {resp.status_code} (quota/rate limit)"
+                    last_err = f"{model} {provider} Key#{idx}: HTTP {resp.status_code} (quota/rate limit)"
                     time.sleep(1.0)
                     continue
                 else:
-                    last_err = f"{model} Key#{idx}: HTTP {resp.status_code}"
+                    err_msg = ""
+                    try:
+                        err_msg = str((resp.json().get("error") or {}).get("message") or "")[:90]
+                    except Exception:
+                        pass
+                    last_err = f"{model} {provider} Key#{idx}: HTTP {resp.status_code}" + (f" ({err_msg})" if err_msg else "")
             except Exception as e:
-                last_err = f"{model} Key#{idx}: {str(e)[:120]}"
+                last_err = f"{model} {provider} Key#{idx}: {str(e)[:120]}"
                 time.sleep(0.5)
     return None, last_err
 
