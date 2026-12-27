@@ -31,14 +31,10 @@ jobs:
 
       - name: Install dependencies
         run: pip install --quiet requests supabase
-
-      - name: Run AI Profit Alpha & Bug Hunter
+        
+- name: Run AI Profit Alpha & Bug Hunter
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
-          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
-          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
-          CRYPTOPANIC_API_KEY: ${{ secrets.CRYPTOPANIC_API_KEY }}
-          DEEP_AUDIT: ${{ github.event.inputs.deep_audit || 'false' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python ai_supervisor.py
