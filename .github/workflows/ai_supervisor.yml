@@ -1,0 +1,44 @@
+name: AI Profit Alpha & Daily Bug Hunter
+
+on:
+  schedule:
+    # Har 3 ghante live Profit Alpha + News Shield (00:30 UTC / 06:00 AM IST par automatic Daily Deep Code Bug Audit)
+    - cron: '30 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      deep_audit:
+        description: 'Run full 7-file Python code bug audit + Profit Alpha now'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ai-supervisor-v93
+  cancel-in-progress: false
+
+jobs:
+  run-supervisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install --quiet requests supabase
+
+      - name: Run AI Profit Alpha & Bug Hunter
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          CRYPTOPANIC_API_KEY: ${{ secrets.CRYPTOPANIC_API_KEY }}
+          DEEP_AUDIT: ${{ github.event.inputs.deep_audit || 'false' }}
+        run: python ai_supervisor.py
