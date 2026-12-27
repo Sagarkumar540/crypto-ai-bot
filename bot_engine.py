@@ -27,6 +27,68 @@ from trade_manager import (
 )
 
 
+def fetch_ai_supervisor_directives(now_utc):
+    """
+    Reads latest valid (<=6h) AI Supervisor report from Supabase.
+    Safe fallback to NORMAL/1.0x if table doesn't exist, expired, or offline.
+    """
+    default = {
+        "macro_mode": "NORMAL",
+        "direction_bias": "NEUTRAL",
+        "focus_pairs": set(),
+        "avoid_pairs": set(),
+        "risk_scale": 1.0,
+    }
+    try:
+        res = db_retry(
+            lambda: supabase.table("ai_supervisor_reports")
+            .select("macro_mode,metrics_snapshot,valid_until")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data if res and res.data else []
+        if not rows:
+            return default
+        row = rows[0]
+        valid_dt = parse_iso_utc(row.get("valid_until"))
+        if valid_dt and now_utc > valid_dt:
+            return default
+
+        macro_mode = str(row.get("macro_mode") or "NORMAL").upper().strip()
+        if macro_mode not in ("NORMAL", "CAUTION_HALF_RISK", "PAUSE_LONG", "PAUSE_SHORT"):
+            macro_mode = "NORMAL"
+
+        snap = row.get("metrics_snapshot")
+        if isinstance(snap, str):
+            try:
+                snap = json.loads(snap)
+            except Exception:
+                snap = {}
+        pd = (snap.get("profit_directives") if isinstance(snap, dict) else None) or {}
+
+        bias = str(pd.get("direction_bias") or "NEUTRAL").upper().strip()
+        if bias not in ("BULLISH", "BEARISH", "NEUTRAL"):
+            bias = "NEUTRAL"
+
+        focus = {str(p).upper().strip() for p in (pd.get("focus_pairs") or []) if p}
+        avoid = {str(p).upper().strip() for p in (pd.get("avoid_pairs") or []) if p} - focus
+        try:
+            risk_scale = max(0.50, min(1.20, float(pd.get("risk_scale") or 1.0)))
+        except Exception:
+            risk_scale = 1.0
+
+        return {
+            "macro_mode": macro_mode,
+            "direction_bias": bias,
+            "focus_pairs": focus,
+            "avoid_pairs": avoid,
+            "risk_scale": risk_scale,
+        }
+    except Exception:
+        return default
+
+
 def run_single_window(products_map, window_deadline):
     RUNTIME["usd_inr"] = fetch_live_usd_inr()
 
@@ -54,6 +116,7 @@ def run_single_window(products_map, window_deadline):
     analysis_cache = {}
     pair_atr_cache = {}
     now_utc = datetime.now(timezone.utc)
+    ai_dir = fetch_ai_supervisor_directives(now_utc)
     now_ts = int(time.time())
     entry_candidates = []
     p1_exited_any = False
@@ -132,7 +195,8 @@ def run_single_window(products_map, window_deadline):
 
             signal = evaluate_entry_signal(pair, data, evo_mem, tier, market_ctx)
             if signal:
-                entry_candidates.append((signal["score"], bot, pair, balance, ath_balance, evo_mem, tier, t_info, data, signal))
+                eff_score = signal["score"] + (0.3 if pair in ai_dir["focus_pairs"] else 0.0)
+                entry_candidates.append((eff_score, bot, pair, balance, ath_balance, evo_mem, tier, t_info, data, signal))
 
         except Exception as bot_err:
             print(f"[ISOLATED BOT SCAN ERROR] {bot.get('name', 'Unknown')}: {bot_err}")
@@ -155,11 +219,10 @@ def run_single_window(products_map, window_deadline):
     )
     fleet_circuit_tripped = (fleet_daily_loss_pct >= FLEET_HARD_STOP_LOSS_PCT) or in_6h_fleet_pause
 
-    # Daily Soft Brake, Post-Circuit Recovery Risk (0.55x), Intraday Peak-DD Brake & Profit-Giveback Shield
     daily_risk_mult = 1.0
     intraday_dd_pct = ((peak_daily_pnl - fleet_daily_pnl) / total_fleet_capital * 100.0) if peak_daily_pnl > fleet_daily_pnl else 0.0
     if fleet_daily_loss_pct >= FLEET_DAILY_CIRCUIT_LOSS_PCT:
-        daily_risk_mult = 0.55  # Resumed after 6h pause -> gentle recovery risk
+        daily_risk_mult = 0.55
     elif fleet_daily_loss_pct >= FLEET_SOFT_BRAKE_LOSS_PCT or intraday_dd_pct >= INTRADAY_DD_BRAKE_PCT:
         daily_risk_mult = 0.60
     elif peak_daily_pnl >= (total_fleet_capital * DAILY_PROFIT_LOCK_TRIGGER_PCT / 100.0):
@@ -168,11 +231,10 @@ def run_single_window(products_map, window_deadline):
             daily_risk_mult = 0.60
 
     total_used_margin = sum(estimate_open_margin(b) for b in active_bots if b.get("in_trade"))
-    # Only count AT-RISK open trades (TP1 not yet hit — breakeven runners don't block new entries!)
     long_at_risk = sum(1 for b in active_bots if b.get("in_trade") and not b.get("tp1_hit") and (b.get("direction") or "LONG") == "LONG")
     short_at_risk = sum(1 for b in active_bots if b.get("in_trade") and not b.get("tp1_hit") and b.get("direction") == "SHORT")
 
-    # PRIORITY 2: Execute best-scoring TWO-WAY signals with Risk-Scaled Crowd Control
+    # PRIORITY 2: Execute best-scoring TWO-WAY signals with AI Alpha + Risk-Scaled Crowd Control
     if not fleet_circuit_tripped:
         entry_candidates.sort(key=lambda x: x[0], reverse=True)
         for score, bot, pair, balance, ath_balance, evo_mem, tier, t_info, data, signal in entry_candidates:
@@ -183,13 +245,19 @@ def run_single_window(products_map, window_deadline):
 
             direction = signal["direction"]
 
-            # Direction-specific shock pause (>=3 SLs in 25m -> pause THAT side 45m, other side stays open!)
             if direction == "LONG" and daily_stats["shock_pause_long"]:
                 continue
             if direction == "SHORT" and daily_stats["shock_pause_short"]:
                 continue
 
-            # Smart Risk-Scaled Crowd Control (allows winning trends to scale once early bots hit TP1!)
+            # AI Supervisor Macro Shield & Trap-Coin Filter (v9.3 Pro)
+            if pair in ai_dir["avoid_pairs"]:
+                continue
+            if direction == "LONG" and ai_dir["macro_mode"] == "PAUSE_LONG":
+                continue
+            if direction == "SHORT" and ai_dir["macro_mode"] == "PAUSE_SHORT":
+                continue
+
             at_risk_same_dir = long_at_risk if direction == "LONG" else short_at_risk
             if at_risk_same_dir >= CROWD_REDUCED_RISK_SLOTS:
                 continue
@@ -201,8 +269,21 @@ def run_single_window(products_map, window_deadline):
                 in_survival = bool((evo_mem.get("_survival") or {}).get("active", False))
                 streak_mult = get_bot_streak_risk_mult(evo_mem)
                 risk_mode = "SURVIVAL" if in_survival else ("SOFT_BRAKE" if (daily_risk_mult < 1.0 or streak_mult < 1.0) else "STANDARD")
+
+                # AI Profit Alpha Risk Scaling (focus boost 1.20x + bias align + macro half-risk, strictly capped <= 1.50%)
+                ai_mult = ai_dir["risk_scale"]
+                if ai_dir["macro_mode"] == "CAUTION_HALF_RISK":
+                    ai_mult = min(ai_mult, 0.50)
+                if pair in ai_dir["focus_pairs"]:
+                    ai_mult *= 1.20
+                if (direction == "LONG" and ai_dir["direction_bias"] == "BULLISH") or (direction == "SHORT" and ai_dir["direction_bias"] == "BEARISH"):
+                    ai_mult *= 1.10
+                elif (direction == "LONG" and ai_dir["direction_bias"] == "BEARISH") or (direction == "SHORT" and ai_dir["direction_bias"] == "BULLISH"):
+                    ai_mult *= 0.80
+                ai_mult = max(0.45, min(1.30, ai_mult))
+
                 base_risk = min(0.5, signal["tier_risk_pct"]) if in_survival else signal["tier_risk_pct"]
-                risk_pct = round(max(0.35, base_risk * daily_risk_mult * crowd_risk_mult * streak_mult), 2)
+                risk_pct = round(min(1.50, max(0.35, base_risk * daily_risk_mult * crowd_risk_mult * streak_mult * ai_mult)), 2)
 
                 raw_notional = (balance * (risk_pct / 100.0)) / signal["sl_dist_pct"]
                 if signal["regime"] == "High_Volatility":
@@ -229,7 +310,6 @@ def run_single_window(products_map, window_deadline):
                 if ((total_used_margin + est_margin) / total_fleet_capital) > MAX_TOTAL_MARGIN_USAGE:
                     continue
 
-                # Capture timestamp BEFORE order submission so instant fills are never missed
                 order_submit_ts = int(time.time())
                 order_submit_iso = datetime.now(timezone.utc).isoformat()
                 order_side = "buy" if direction == "LONG" else "sell"
@@ -308,7 +388,8 @@ def run_single_window(products_map, window_deadline):
                 log_decision({
                     "bot_id": f"BOT_{bot['id']}", "exchange": "Delta_Exchange", "margin_mode": "ISOLATED",
                     "capital_tier": tier["name"], "risk_mode": risk_mode, "market_regime": signal["regime"],
-                    "market_bias": market_ctx["bias"], "htf_bias": signal["htf_bias"], "confluence_score": signal["score"],
+                    "market_bias": market_ctx["bias"], "ai_macro_mode": ai_dir["macro_mode"], "ai_bias": ai_dir["direction_bias"],
+                    "htf_bias": signal["htf_bias"], "confluence_score": signal["score"],
                     "action": "BUY" if direction == "LONG" else "SELL",
                     "risk_pct_used": risk_pct,
                     "order_type": "LIMIT_MAKER", "pair": pair, "leverage": signal["leverage"],
@@ -321,7 +402,7 @@ def run_single_window(products_map, window_deadline):
                 continue
 
     # ==========================================================================
-    # 0.1s REAL-TIME WEBSOCKET TICK WATCHER (NO RETROACTIVE WICK BUG + HEARTBEAT)
+    # 0.1s REAL-TIME WEBSOCKET TICK WATCHER
     # ==========================================================================
     if time.monotonic() >= (window_deadline - 5):
         return
