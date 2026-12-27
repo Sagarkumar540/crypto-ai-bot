@@ -16,7 +16,6 @@ def _is_valid_tradable_symbol(sym):
 
 
 def fetch_live_market_snapshot(products_map=None):
-    """Scans live Delta Exchange India perpetuals and ranks Top-25 by Institutional Liquidity Score (Turnover x OI / Spread)."""
     tickers = {}
     top_pairs = []
     pmap = products_map or {}
@@ -28,7 +27,7 @@ def fetch_live_market_snapshot(products_map=None):
         for item in items:
             sym = str(item.get("symbol") or "").upper()
             ctype = str(item.get("contract_type", "")).lower()
-            if not _is_valid_tradable_symbol(sym) or ("perpetual" not in ctype and sym not in FALLBACK_COINS):
+            if not sym.endswith("USD") or ("perpetual" not in ctype and sym not in FALLBACK_COINS):
                 continue
 
             price = float(item.get("mark_price") or item.get("close") or 0)
@@ -53,8 +52,9 @@ def fetch_live_market_snapshot(products_map=None):
                 "product_id": pmeta.get("product_id") or item.get("product_id"),
                 "source": "DELTA"
             }
+            # Always keep live ticker so any already-open trade (even on newly blocked RWA pairs) can manage SL/TP/Exit cleanly!
             tickers[sym] = info
-            if price > 0 and vol_usd > 0 and spread_pct <= 0.15:
+            if _is_valid_tradable_symbol(sym) and price > 0 and vol_usd > 0 and spread_pct <= 0.15:
                 candidates.append((liq_score, sym))
 
         candidates.sort(reverse=True)
@@ -163,7 +163,6 @@ def compute_ema(values, period):
 
 
 def compute_atr(candles, period=14):
-    """True Wilder's smoothed ATR."""
     if len(candles) < period + 2:
         return 0.0
     trs = []
@@ -177,7 +176,6 @@ def compute_atr(candles, period=14):
 
 
 def compute_rsi(closes, period=14):
-    """True Wilder's smoothed RSI."""
     if len(closes) < period + 2:
         return 50.0
     gains, losses = [], []
@@ -197,7 +195,6 @@ def compute_rsi(closes, period=14):
 
 
 def compute_adx(candles, period=14):
-    """Wilder's ADX to accurately separate Trending vs Sideways markets."""
     if len(candles) < (period * 2) + 2:
         return 20.0
     trs, plus_dms, minus_dms = [], [], []
@@ -236,7 +233,6 @@ def compute_adx(candles, period=14):
 
 
 def compute_vwap(candles):
-    """Rolling institutional session VWAP over closed 5m candles."""
     pv_sum = 0.0
     v_sum = 0.0
     for c in candles:
@@ -248,11 +244,6 @@ def compute_vwap(candles):
 
 
 def get_market_context(live_btc_price=0.0):
-    """
-    Two-Way Soft Market Context (NO rigid Uptrend=LONG-only / Downtrend=SHORT-only block!).
-    Provides a gentle score bonus when aligned with BTC+ETH, and flags extreme 30m flash spikes
-    so counter-trend trades during a live waterfall/rocket require extra confirmation instead of blocking blindly.
-    """
     c1h_btc = get_candles("BTCUSD", "1h", 34)
     c15m_btc = get_candles("BTCUSD", "15m", 18)
     c1h_eth = get_candles("ETHUSD", "1h", 28)
