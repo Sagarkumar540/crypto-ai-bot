@@ -47,7 +47,10 @@ SLIPPAGE_BUFFER = 0.0003            # 0.03% Slippage Buffer on Market Exits
 MAX_FLEET_BOTS = 15                 # Strict 1-Coin = 1-Bot across Top 15 Liquid Pairs
 LIQUIDITY_SCAN_POOL = 25            # Scans Top 25 Delta India perpetuals by institutional liquidity
 CORE_ANCHOR_PAIRS = {"BTCUSD", "ETHUSD"}  # Core market leaders (never auto-swapped unless offline)
-STABLECOIN_BASES = {"USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD", "BUSD"}
+STABLECOIN_BASES = {
+    "USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD", "BUSD",
+    "XAUT", "PAXG", "SILVER", "SLVON", "QQQB", "NVDAB", "GOLD", "SPX", "TSLA", "AAPL"
+}
 ROTATION_DROP_RANK = 18             # Non-core coin drops below Rank #18 liquidity -> auto-swap into Top-15
 ROTATION_MIN_STAY_HOURS = 12        # Min 12h stay after rotating (prevents constant coin hopping)
 QUARANTINE_HOURS = 72               # Chronic losing coin quarantined 72h and replaced automatically
