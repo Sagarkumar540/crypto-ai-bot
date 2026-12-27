@@ -2,13 +2,14 @@ import time
 from datetime import datetime, timezone, timedelta
 from config_db import (
     supabase, LIVE_TRADING, MAX_FLEET_BOTS, LIQUIDITY_SCAN_POOL,
-    CORE_ANCHOR_PAIRS, ROTATION_DROP_RANK, ROTATION_MIN_STAY_HOURS,
-    QUARANTINE_HOURS, AUTO_SWAP_CONSEC_SLS, SHOCK_SL_COUNT,
-    SHOCK_WINDOW_MIN, SHOCK_PAUSE_MIN, CONSECUTIVE_SL_PAUSE_HOURS,
-    BOT_DAILY_CIRCUIT_LOSS_PCT, BOT_CIRCUIT_PAUSE_HOURS, ZOMBIE_HOURS,
-    SURVIVAL_MIN_BALANCE, PEAK_DB_STEP_PCT, get_usd_inr, get_capital_tier,
-    log_decision, db_retry, safe_update_bot, safe_insert_bot,
-    safe_insert_trade, parse_iso_utc, parse_memory
+    CORE_ANCHOR_PAIRS, STABLECOIN_BASES, ROTATION_DROP_RANK,
+    ROTATION_MIN_STAY_HOURS, QUARANTINE_HOURS, AUTO_SWAP_CONSEC_SLS,
+    SHOCK_SL_COUNT, SHOCK_WINDOW_MIN, SHOCK_PAUSE_MIN,
+    CONSECUTIVE_SL_PAUSE_HOURS, BOT_DAILY_CIRCUIT_LOSS_PCT,
+    BOT_CIRCUIT_PAUSE_HOURS, ZOMBIE_HOURS, SURVIVAL_MIN_BALANCE,
+    PEAK_DB_STEP_PCT, get_usd_inr, get_capital_tier, log_decision,
+    db_retry, safe_update_bot, safe_insert_bot, safe_insert_trade,
+    parse_iso_utc, parse_memory
 )
 from exchange_bridge import (
     calculate_net_pnl, cancel_open_stop_orders, sync_live_exchange_fill,
@@ -50,20 +51,20 @@ def pick_strictly_unused_pair(all_bots, top_pairs, pool_depth=MAX_FLEET_BOTS, ti
 
 def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now_ts):
     """
-    Autonomous Institutional Liquidity & Performance Coin Rotator (v9.1):
-    1. Duplicate Pair Self-Heal -> Instant swap so 1-Coin = 1-Bot never breaks.
-    2. Broken/Offline/Wide-Spread Coin -> Instant swap into Top-15 liquid pair.
-    3. Chronic Bleeder (3 consec SLs OR >=6 trades with WR<35%, PF<0.85, Net<-12) -> 72h Quarantine + Auto-Swap.
-    4. Institutional Liquidity Shift (non-core coin drops below Rank #18 & fresh Top-15 liquid coin available) -> Auto-Swap.
+    Autonomous Institutional Liquidity & Performance Coin Rotator (v9.3.1):
+    1. Blocked RWA/Stock/Stablecoin Pair -> Instant migration to Pure Crypto.
+    2. Duplicate Pair Self-Heal -> Instant swap so 1-Coin = 1-Bot never breaks.
+    3. Broken/Offline/Wide-Spread Coin -> Instant swap into Top-15 liquid pair.
+    4. Chronic Bleeder -> 72h Quarantine + Auto-Swap.
+    5. Institutional Liquidity Shift -> Auto-Swap.
     """
     if bot.get("in_trade"):
         return bot["pair"], False, evo_mem
 
-    pair = bot["pair"]
+    pair = str(bot["pair"] or "").upper()
     balance = float(bot.get("balance") or 500)
     t_info = tickers.get(pair)
 
-    # Prune expired quarantine entries
     raw_q = evo_mem.get("_quarantine")
     quarantine = {}
     if isinstance(raw_q, dict):
@@ -78,10 +79,10 @@ def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now
     last_rot_ts = int(evo_mem.get("_last_rotated_ts") or 0)
     stay_ok = (now_ts - last_rot_ts) >= (ROTATION_MIN_STAY_HOURS * 3600)
 
+    is_blocked_rwa = pair.endswith("USD") and (pair[:-3] in STABLECOIN_BASES)
     is_offline = (not t_info or float(t_info.get("price") or 0) <= 0 or float(t_info.get("volume") or 0) <= 0 or float(t_info.get("spread_pct") or 0) > 0.20)
     low_liq_pro = (tier["name"] in ("PRO", "WHALE") and pair not in top_pairs[:tier["pool_depth"]])
 
-    # Duplicate Pair Self-Heal: if another alive bot with smaller id (or already in_trade) holds this pair, rotate this one!
     is_duplicate_pair = False
     for other in all_bots:
         if other.get("id") == bot.get("id"):
@@ -93,7 +94,6 @@ def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now
                 is_duplicate_pair = True
                 break
 
-    # Chronic underperformance check (non-core altcoins only)
     recent = list(evo_mem.get("_recent_pnls") or [])
     consec_losses = int(evo_mem.get("_consec_losses") or 0)
     is_chronic_bleeder = False
@@ -108,7 +108,6 @@ def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now
             if wr < 0.35 and pf < 0.85 and sum(recent) < -12.0:
                 is_chronic_bleeder = True
 
-    # Institutional Liquidity Shift check (non-core altcoin dropped below Top-18 liquidity)
     dropped_liquidity = (
         pair not in CORE_ANCHOR_PAIRS
         and len(top_pairs) >= ROTATION_DROP_RANK
@@ -117,7 +116,10 @@ def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now
 
     rotate_reason = None
     search_depth = tier["pool_depth"]
-    if is_duplicate_pair:
+    if is_blocked_rwa:
+        rotate_reason = f"Blocked slow RWA/stock pair ({pair}) migrated to Pure Crypto"
+        search_depth = LIQUIDITY_SCAN_POOL
+    elif is_duplicate_pair:
         rotate_reason = f"Duplicate pair self-heal ({pair} already managed by another bot)"
         search_depth = LIQUIDITY_SCAN_POOL
     elif is_offline:
@@ -163,7 +165,7 @@ def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now
     log_decision({
         "bot_id": f"BOT_{bot['id']}", "exchange": "Delta_Exchange",
         "action": "AUTO_ROTATE_PAIR", "old_pair": pair, "new_pair": new_pair,
-        "new_pair_liq_rank": (tickers.get(new_pair) or {}).get("liq_rank", 999),
+        "new_pair_liq_rank": new_rank,
         "reasoning": rotate_reason
     })
     return new_pair, True, evo_mem
@@ -174,7 +176,6 @@ def is_fleet_full(all_bots, top_pairs):
 
 
 def get_fleet_daily_stats():
-    """Single Supabase read for daily bot PnL, intraday peak profit, and recent directional SL shocks."""
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     res = db_retry(lambda: supabase.table("trades").select("bot_name,side,pnl,status,created_at").gte("created_at", f"{today_str}T00:00:00Z").execute())
@@ -207,7 +208,6 @@ def get_fleet_daily_stats():
             elif side.startswith("SHORT"):
                 short_shock_sls.append(t_dt)
 
-    # Active only while latest shock cluster is still inside SHOCK_PAUSE_MIN window
     long_shock_active = False
     if len(long_shock_sls) >= SHOCK_SL_COUNT:
         if (now_utc - max(long_shock_sls)).total_seconds() < (SHOCK_PAUSE_MIN * 60):
@@ -430,7 +430,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
         tp1_price = entry_price + (1.35 * r_default) if direction == "LONG" else entry_price - (1.35 * r_default)
         tp2_price = entry_price + (2.25 * r_default) if direction == "LONG" else entry_price - (2.25 * r_default)
 
-    # 0. LIVE TRADING RECONCILIATION & PENDING SL RETRY
     if LIVE_TRADING:
         last_fill_dt = parse_iso_utc(evo_mem.get("_last_fill_ts")) or entry_dt
         seen_ids = list(evo_mem.get("_seen_fill_ids") or [])
@@ -452,7 +451,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
             )
             return
 
-        # Retry any previously unconfirmed exchange SL update immediately
         if evo_mem.get("_sl_sync_pending") and evo_mem.get("_pending_sl_price"):
             p_sl = float(evo_mem["_pending_sl_price"])
             if update_live_exchange_sl(pair, direction, p_sl, tickers.get(pair)):
@@ -466,7 +464,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
     pnl_pct = ((live_price - entry_price) / entry_price * 100.0) if direction == "LONG" else ((entry_price - live_price) / entry_price * 100.0)
     new_peak = max(peak_pnl, pnl_pct)
 
-    # 1. Stop-Loss & Post-SL-Update Flash-Wick Breach Check FIRST
     eff_low = min(live_price, wick_low) if (wick_low and wick_low > 0) else live_price
     eff_high = max(live_price, wick_high) if (wick_high and wick_high > 0) else live_price
     sl_hit = (eff_low <= sl_price) if direction == "LONG" else (eff_high >= sl_price)
@@ -478,11 +475,14 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
         finalize_full_exit(bot, all_bots, top_pairs, tickers, exact_sl_exit, label, bot_daily_pnl, active_trade_pairs, is_zombie=False)
         return
 
-    # 2. 36-Hour Zombie Trade Killer
-    if entry_dt:
+    # 2. 36-Hour Flat Zombie Killer + 48-Hour Hard Stale Exit (only if TP1 NOT hit yet)
+    if entry_dt and not tp1_hit:
         hours_open = (datetime.now(timezone.utc) - entry_dt).total_seconds() / 3600.0
         if hours_open >= ZOMBIE_HOURS and (-0.5 <= pnl_pct <= 0.8):
             finalize_full_exit(bot, all_bots, top_pairs, tickers, live_price, "Zombie Exit (>36h)", bot_daily_pnl, active_trade_pairs, is_zombie=True)
+            return
+        if hours_open >= (ZOMBIE_HOURS + 12):
+            finalize_full_exit(bot, all_bots, top_pairs, tickers, live_price, "Stale Exit (>48h No TP1)", bot_daily_pnl, active_trade_pairs, is_zombie=True)
             return
 
     updates = {}
@@ -494,7 +494,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
 
     be_price = entry_price * (1.0020 if direction == "LONG" else 0.9980)
 
-    # 3. Stage 1: TP1 (1:1.35 R:R) — Partial Book 40% & Move SL to Breakeven (+0.20%)
     tp1_reached = (eff_high >= tp1_price) if direction == "LONG" else (eff_low <= tp1_price)
     if tp1_reached and not tp1_hit:
         if can_partial_split and remaining_pct > 60:
@@ -530,7 +529,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                     open_contracts = max(1, open_contracts - int(tp1_res.get("filled_contracts") or tp1_lots))
                     evo_mem["_contracts"] = open_contracts
                     remaining_pct = round((open_contracts / max(init_contracts, 1)) * 100.0, 2)
-                    sl_moved = True  # Always resize live exchange SL to match smaller open_contracts!
+                    sl_moved = True
                 else:
                     remaining_pct = 60.0
 
@@ -555,7 +554,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                 sl_moved = True
             updates.update({"tp1_hit": True, "evolution_memory": evo_mem})
 
-    # 4. Stage 2: TP2 (1:2.25 R:R) — Partial Book 30% & Lock +0.85R Profit on Final 30% Runner
     tp2_reached = (eff_high >= tp2_price) if direction == "LONG" else (eff_low <= tp2_price)
     if tp2_reached and not tp2_hit:
         lock_sl = entry_price + (0.85 * r_dist) if direction == "LONG" else entry_price - (0.85 * r_dist)
@@ -590,7 +588,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                     open_contracts = max(1, open_contracts - int(tp2_res.get("filled_contracts") or tp2_lots))
                     evo_mem["_contracts"] = open_contracts
                     remaining_pct = round((open_contracts / max(init_contracts, 1)) * 100.0, 2)
-                    sl_moved = True  # Always resize live exchange SL to match smaller open_contracts!
+                    sl_moved = True
                 else:
                     remaining_pct = 30.0
 
@@ -615,7 +613,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                 sl_moved = True
             updates.update({"tp2_hit": True, "evolution_memory": evo_mem})
 
-    # 5. Stage 3: Wide ATR Trailing Stop for Big Home-Run Winners
     if tp2_hit and atr > 0:
         trail_dist = max(atr * 1.6, live_price * 0.015)
         new_trail = (live_price - trail_dist) if direction == "LONG" else (live_price + trail_dist)
@@ -624,7 +621,6 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
             proposed_sl = new_trail
             sl_moved = True
 
-    # Confirm exchange SL FIRST; if live update fails, flag _sl_sync_pending for automatic 5s retry!
     if sl_moved:
         sl_confirmed = True
         if LIVE_TRADING:
