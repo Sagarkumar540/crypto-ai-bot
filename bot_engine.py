@@ -172,6 +172,17 @@ def run_single_window(products_map, window_deadline):
                     "action": "EMERGENCY_PAUSE", "pair": pair,
                     "reasoning": data.get("reason", "Feed error") if data else "No data"
                 })
+                # Open-Trade Safety Guard: even during low-volume/wide-spread pauses (e.g. weekend RWA pairs),
+                # still run manage_open_position with live ticker price so SL & >48h Stale Exit can close stuck trades!
+                if in_trade:
+                    fallback_px = float((t_info or {}).get("price") or 0)
+                    if fallback_px > 0:
+                        manage_open_position(
+                            bot, bots, top_pairs, tickers, fallback_px, fallback_px * 0.012,
+                            bot_daily_pnl, active_trade_pairs
+                        )
+                        if not bot.get("in_trade"):
+                            p1_exited_any = True
                 continue
 
             pair_atr_cache[pair] = data["atr"]
@@ -202,7 +213,6 @@ def run_single_window(products_map, window_deadline):
             print(f"[ISOLATED BOT SCAN ERROR] {bot.get('name', 'Unknown')}: {bot_err}")
             continue
 
-    # RECOMPUTE fresh fleet stats, shock pause, margin & at-risk counts AFTER Priority 1 closures
     if p1_exited_any:
         daily_stats = get_fleet_daily_stats()
         bot_daily_pnl = daily_stats["bot_daily_pnl"]
@@ -234,7 +244,6 @@ def run_single_window(products_map, window_deadline):
     long_at_risk = sum(1 for b in active_bots if b.get("in_trade") and not b.get("tp1_hit") and (b.get("direction") or "LONG") == "LONG")
     short_at_risk = sum(1 for b in active_bots if b.get("in_trade") and not b.get("tp1_hit") and b.get("direction") == "SHORT")
 
-    # PRIORITY 2: Execute best-scoring TWO-WAY signals with AI Alpha + Risk-Scaled Crowd Control
     if not fleet_circuit_tripped:
         entry_candidates.sort(key=lambda x: x[0], reverse=True)
         for score, bot, pair, balance, ath_balance, evo_mem, tier, t_info, data, signal in entry_candidates:
@@ -401,9 +410,6 @@ def run_single_window(products_map, window_deadline):
                 print(f"[ISOLATED ENTRY ERROR] {bot.get('name', 'Unknown')}: {exec_err}")
                 continue
 
-    # ==========================================================================
-    # 0.1s REAL-TIME WEBSOCKET TICK WATCHER
-    # ==========================================================================
     if time.monotonic() >= (window_deadline - 5):
         return
 
