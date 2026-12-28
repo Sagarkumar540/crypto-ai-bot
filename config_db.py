@@ -7,7 +7,7 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# 1. CLOUD & DELTA EXCHANGE INDIA LIFETIME CONFIGURATION (v9.1 AUTONOMOUS MASTER)
+# 1. CLOUD & DELTA EXCHANGE INDIA LIFETIME CONFIGURATION (v9.3.1 AUTONOMOUS MASTER)
 # ==============================================================================
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
@@ -35,57 +35,56 @@ DELTA_BASE_URL = "https://api.india.delta.exchange"
 BINANCE_BASE_URL = "https://api.binance.com"
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/9.1"})
+HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/9.3"})
 
-# Delta Exchange India Fee Structure (verify current tiers in your Delta account)
-MAKER_FEE_RATE = 0.0002             # 0.02% LIMIT_MAKER (Post-Only Entry / TP)
-TAKER_FEE_RATE = 0.0005             # 0.05% MARKET (Stop-Loss / Emergency Exit)
-GST_RATE = 0.18                     # 18% GST on Exchange Fees
-SLIPPAGE_BUFFER = 0.0003            # 0.03% Slippage Buffer on Market Exits
+# Delta Exchange India Fee Structure
+MAKER_FEE_RATE = 0.0002
+TAKER_FEE_RATE = 0.0005
+GST_RATE = 0.18
+SLIPPAGE_BUFFER = 0.0003
 
 # Lifetime Protection, Autonomous Liquidity Rotation & Self-Scaling Constants
-MAX_FLEET_BOTS = 15                 # Strict 1-Coin = 1-Bot across Top 15 Liquid Pairs
-LIQUIDITY_SCAN_POOL = 25            # Scans Top 25 Delta India perpetuals by institutional liquidity
-CORE_ANCHOR_PAIRS = {"BTCUSD", "ETHUSD"}  # Core market leaders (never auto-swapped unless offline)
+MAX_FLEET_BOTS = 15
+LIQUIDITY_SCAN_POOL = 25
+CORE_ANCHOR_PAIRS = {"BTCUSD", "ETHUSD"}
 STABLECOIN_BASES = {
     "USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD", "BUSD",
     "XAUT", "PAXG", "SILVER", "SLVON", "QQQB", "NVDAB", "GOLD", "SPX", "TSLA", "AAPL"
 }
-ROTATION_DROP_RANK = 18             # Non-core coin drops below Rank #18 liquidity -> auto-swap into Top-15
-ROTATION_MIN_STAY_HOURS = 12        # Min 12h stay after rotating (prevents constant coin hopping)
-QUARANTINE_HOURS = 72               # Chronic losing coin quarantined 72h and replaced automatically
-AUTO_SWAP_CONSEC_SLS = 3            # 3 consecutive SLs on non-core coin -> quarantine & rotate
-REGIME_DECAY_HOURS = 72             # Penalized regime auto-recovers after 72h idle (adapts to new month)
-MAX_TOTAL_MARGIN_USAGE = 0.75       # Keeps 25% free margin cushion
+ROTATION_DROP_RANK = 18
+ROTATION_MIN_STAY_HOURS = 12
+QUARANTINE_HOURS = 72
+AUTO_SWAP_CONSEC_SLS = 3
+REGIME_DECAY_HOURS = 72
+MAX_TOTAL_MARGIN_USAGE = 0.75
 
-# Smart Risk-Scaled Crowd Control (NO rigid 4-bot cap on winning trends!)
-# Only AT-RISK trades (TP1 NOT yet hit) count. Once TP1 moves SL to breakeven, slot frees up!
-CROWD_FULL_RISK_SLOTS = 3           # 1st-3rd at-risk same-direction trades = 1.00x risk
-CROWD_REDUCED_RISK_SLOTS = 5        # 4th-5th at-risk same-direction trades = 0.55x risk
-CROWD_REDUCED_RISK_MULT = 0.55      # Lighter loss on correlated pullbacks while still trading!
+# Smart Risk-Scaled Crowd Control
+CROWD_FULL_RISK_SLOTS = 3
+CROWD_REDUCED_RISK_SLOTS = 5
+CROWD_REDUCED_RISK_MULT = 0.55
 
-# Fleet Shock Protection (persisted via Supabase trades table across restarts)
-SHOCK_SL_COUNT = 3                  # If >=3 SLs hit in same direction within SHOCK_WINDOW_MIN...
-SHOCK_WINDOW_MIN = 25               # ...pause NEW entries on THAT direction only for 45 min
-SHOCK_PAUSE_MIN = 45                # Opposite direction stays completely open!
+# Fleet Shock Protection
+SHOCK_SL_COUNT = 3
+SHOCK_WINDOW_MIN = 25
+SHOCK_PAUSE_MIN = 45
 
-# Daily Equity Protection (Small losses, protect green days, fast recovery)
-SL_COOLDOWN_MINUTES = 45            # 45m cooldown after 1st SL
-CONSECUTIVE_SL_PAUSE_HOURS = 3      # 3h coin pause after 2 consecutive SLs
-BOT_DAILY_CIRCUIT_LOSS_PCT = 4.5    # 3 full SLs (~4.5% on INR 500) -> 8h single-bot pause
+# Daily Equity Protection
+SL_COOLDOWN_MINUTES = 45
+CONSECUTIVE_SL_PAUSE_HOURS = 3
+BOT_DAILY_CIRCUIT_LOSS_PCT = 4.5
 BOT_CIRCUIT_PAUSE_HOURS = 8
-FLEET_SOFT_BRAKE_LOSS_PCT = 1.0     # Down >=1.0% today -> cut new trade risk to 0.60x (still trades!)
-INTRADAY_DD_BRAKE_PCT = 1.2         # Drop >=1.2% from today peak -> cut new risk to 0.60x
-FLEET_DAILY_CIRCUIT_LOSS_PCT = 2.5  # Down >=2.5% today -> rolling 6h pause, then 0.55x recovery risk
+FLEET_SOFT_BRAKE_LOSS_PCT = 1.0
+INTRADAY_DD_BRAKE_PCT = 1.2
+FLEET_DAILY_CIRCUIT_LOSS_PCT = 2.5
 FLEET_CIRCUIT_PAUSE_HOURS = 6
-FLEET_HARD_STOP_LOSS_PCT = 4.0      # Down >=4.0% today -> hard pause rest of UTC day (capital shield)
-DAILY_PROFIT_LOCK_TRIGGER_PCT = 1.8 # If day peaked >= +1.8% and drops back 40%...
-DAILY_PROFIT_LOCK_GIVEBACK = 0.40   # ...cut risk to 0.60x to lock green day!
+FLEET_HARD_STOP_LOSS_PCT = 4.0
+DAILY_PROFIT_LOCK_TRIGGER_PCT = 1.8
+DAILY_PROFIT_LOCK_GIVEBACK = 0.40
 
-SURVIVAL_DRAWDOWN_PCT = 10.0        # Cut risk to 0.5% until 50% of drawdown recovers
-ZOMBIE_HOURS = 36                   # Close stagnant trade after 36h
-SURVIVAL_MIN_BALANCE = 150.0        # Below INR 150 -> Bot marked DEAD
-PEAK_DB_STEP_PCT = 0.25             # Prevents Supabase write spam during 0.1s WebSocket ticks
+SURVIVAL_DRAWDOWN_PCT = 10.0
+ZOMBIE_HOURS = 36
+SURVIVAL_MIN_BALANCE = 150.0
+PEAK_DB_STEP_PCT = 0.25
 
 FALLBACK_COINS = [
     "BTCUSD", "ETHUSD", "SOLUSD", "BNBUSD", "XRPUSD",
@@ -101,7 +100,6 @@ def get_usd_inr():
 
 
 def round_to_tick(price, tick_size):
-    """Exact Decimal tick-size rounding so Delta Exchange never rejects orders."""
     try:
         p = Decimal(str(price))
         t = Decimal(str(tick_size))
@@ -121,14 +119,12 @@ def get_capital_tier(balance, fleet_full=False):
         tier = {"name": "GROWTH", "base_risk_pct": 1.25, "max_leverage": 3, "max_spread_pct": 0.12, "vault_share": 0.30, "pool_depth": 15, "split_chunks": 1}
     else:
         tier = {"name": "MICRO", "base_risk_pct": 1.50, "max_leverage": 3, "max_spread_pct": 0.15, "vault_share": 0.25, "pool_depth": 15, "split_chunks": 1}
-
     if fleet_full:
         tier["vault_share"] = min(0.50, round(tier["vault_share"] + 0.10, 2))
     return tier
 
 
 def estimate_open_margin(bot):
-    """Calculates true isolated margin used by an open bot across mixed Micro/Whale fleets."""
     bal = float(bot.get("balance") or 0)
     notional = float(bot.get("trade_size_inr") or 0)
     remaining = float(bot.get("remaining_pct") or 100.0) / 100.0
@@ -211,7 +207,10 @@ def parse_iso_utc(ts_str):
     if not ts_str:
         return None
     try:
-        return datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(ts_str).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except Exception:
         return None
 
