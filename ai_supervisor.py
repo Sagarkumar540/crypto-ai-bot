@@ -9,11 +9,11 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# DELTA INDIA QUANT v9.3.1 PRO — AI PROFIT ALPHA, MACRO SHIELD & DAILY BUG HUNTER
-# - Auto-probing for ALL AQ. & AIza... keys (AI Studio x-goog-api-key -> Vertex fallback)
-# - Multi-Key Gemini API Rotation (GEMINI_API_KEY_1 / _2 / _3 / GEMINI_API_KEY)
-# - Live Top-20 Delta India Perpetuals Momentum, OI & Funding-Squeeze Scanner
-# - Smart Runner Filter (does not falsely flag TP1/TP2 winning runners as stuck!)
+# DELTA INDIA QUANT v9.3.2 PRO — AI PROFIT ALPHA, MACRO SHIELD & DAILY BUG HUNTER
+# - Uses active Dec 2026 Free-Tier Gemini models (3.5-flash-lite, helium, 4-hydrogen, 3.8-flash)
+# - Clean AQ. / AIza Auth-Key support via x-goog-api-key on generativelanguage.googleapis.com
+# - Detailed non-secret per-attempt error diagnostics (never hides AI Studio errors)
+# - Smart Runner Filter (does not falsely flag TP1/TP2 winning runners as stuck)
 # ==============================================================================
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
@@ -24,7 +24,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "DeltaAISupervisor/9.3.1"})
+HTTP.headers.update({"User-Agent": "DeltaAISupervisor/9.3.2"})
 
 CODE_FILES = [
     "config_db.py",
@@ -41,10 +41,12 @@ EXCLUDED_BASES = {
     "XAUT", "PAXG", "SILVER", "SLVON", "QQQB", "NVDAB", "GOLD", "SPX", "TSLA", "AAPL",
 }
 
+# Active Google AI Studio Free-Tier Models (Dec 2026)
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
 ]
 
 NEWS_RSS_FEEDS = [
@@ -78,14 +80,15 @@ def load_gemini_keys():
 
 def call_gemini_json(prompt, keys):
     """
-    Calls Gemini REST API using x-goog-api-key header.
-    Always tries AI Studio (generativelanguage.googleapis.com) FIRST for both AIza and AQ. keys,
-    and automatically falls back to Vertex Express (aiplatform.googleapis.com) for AQ. keys if needed.
+    Calls Google AI Studio Gemini REST API directly using x-goog-api-key header
+    (works natively for both AQ. Auth Keys and AIza keys).
+    Logs exact failure reasons cleanly without exposing keys.
     """
     if not keys:
         return None, "No GEMINI_API_KEY configured in GitHub Secrets."
 
     last_err = "Unknown Gemini API error"
+    first_err = None
     fence = "`" * 3
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -97,56 +100,58 @@ def call_gemini_json(prompt, keys):
     }
 
     for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         for idx, api_key in enumerate(keys, start=1):
-            endpoints = [
-                ("AIStudio", f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"),
-            ]
-            if api_key.startswith("AQ."):
-                endpoints.append(
-                    ("Vertex", f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent")
+            try:
+                resp = HTTP.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                    json=payload,
+                    timeout=55,
                 )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    cands = data.get("candidates") or []
+                    if not cands:
+                        last_err = f"{model} Key#{idx}: empty candidates"
+                        print(f"[AI TRY] {last_err}")
+                        continue
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
+                    if not raw_text:
+                        last_err = f"{model} Key#{idx}: empty text"
+                        print(f"[AI TRY] {last_err}")
+                        continue
+                    if raw_text.startswith(fence):
+                        raw_text = raw_text.split("\n", 1)[-1]
+                        if raw_text.endswith(fence):
+                            raw_text = raw_text[:-3]
+                    parsed = json.loads(raw_text.strip())
+                    return parsed, f"{model} (AIStudio Key #{idx})"
+                else:
+                    err_msg = ""
+                    try:
+                        err_obj = resp.json().get("error") or {}
+                        err_msg = str(err_obj.get("message") or "")[:120]
+                    except Exception:
+                        pass
+                    last_err = f"{model} Key#{idx}: HTTP {resp.status_code}" + (f" ({err_msg})" if err_msg else "")
+                    if not first_err:
+                        first_err = last_err
+                    print(f"[AI TRY] {last_err}")
+                    if resp.status_code in (429, 503):
+                        time.sleep(1.0)
+            except Exception as e:
+                last_err = f"{model} Key#{idx}: {str(e)[:120]}"
+                if not first_err:
+                    first_err = last_err
+                print(f"[AI TRY] {last_err}")
+                time.sleep(0.5)
 
-            for provider, url in endpoints:
-                try:
-                    resp = HTTP.post(
-                        url,
-                        headers={
-                            "Content-Type": "application/json",
-                            "x-goog-api-key": api_key,
-                        },
-                        json=payload,
-                        timeout=50,
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        cands = data.get("candidates") or []
-                        if not cands:
-                            last_err = f"{model} {provider} Key#{idx}: empty candidates"
-                            continue
-                        parts = (cands[0].get("content") or {}).get("parts") or []
-                        raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
-                        if not raw_text:
-                            last_err = f"{model} {provider} Key#{idx}: empty text"
-                            continue
-                        if raw_text.startswith(fence):
-                            raw_text = raw_text.split("\n", 1)[-1]
-                            if raw_text.endswith(fence):
-                                raw_text = raw_text[:-3]
-                        parsed = json.loads(raw_text.strip())
-                        return parsed, f"{model} ({provider} Key #{idx})"
-                    else:
-                        err_msg = ""
-                        try:
-                            err_msg = str((resp.json().get("error") or {}).get("message") or "")[:110]
-                        except Exception:
-                            pass
-                        last_err = f"{model} {provider} Key#{idx}: HTTP {resp.status_code}" + (f" ({err_msg})" if err_msg else "")
-                        if resp.status_code in (429, 503):
-                            time.sleep(1.0)
-                except Exception as e:
-                    last_err = f"{model} {provider} Key#{idx}: {str(e)[:120]}"
-                    time.sleep(0.5)
-    return None, last_err
+    return None, (first_err or last_err)
 
 
 def is_clean_crypto_pair(sym):
@@ -400,7 +405,6 @@ def audit_and_autoheal_trading_db():
                 "action_taken": "Alerted for immediate check.",
             })
 
-        # Only flag >48h open trades that have NOT hit TP1 (winning TP1/TP2 runners are healthy!)
         entry_dt = parse_iso_utc(b.get("entry_time"))
         if in_trade and entry_dt and not tp1_hit:
             hrs_open = (now_utc - entry_dt).total_seconds() / 3600.0
@@ -409,7 +413,7 @@ def audit_and_autoheal_trading_db():
                     "bot_or_pair": f"{bname} ({pair})",
                     "severity": "MEDIUM",
                     "issue": f"Unbooked trade open for {hrs_open:.1f}h (>48h without TP1 or Zombie exit).",
-                    "action_taken": "Check if pair is blocked/illiquid; trade_manager >48h exit will close it.",
+                    "action_taken": "Check if pair is blocked/illiquid; bot_engine emergency exit will close it.",
                 })
 
         if status not in ("DEAD", "PAUSED") and pair:
@@ -646,10 +650,10 @@ def run_supervisor():
     force_deep = os.environ.get("DEEP_AUDIT", "false").lower() == "true"
     deep_code_audit = force_deep or (now_utc.hour in (0, 1))
     mode_label = "DAILY_DEEP_AUDIT" if deep_code_audit else "3H_ALPHA_SHIELD"
-    print(f"[AI SUPERVISOR v9.3.1] Starting {mode_label} at {now_utc.isoformat()}")
+    print(f"[AI SUPERVISOR v9.3.2] Starting {mode_label} at {now_utc.isoformat()}")
 
     keys = load_gemini_keys()
-    print(f"[AI SUPERVISOR v9.3.1] Loaded {len(keys)} Gemini API key(s).")
+    print(f"[AI SUPERVISOR v9.3.2] Loaded {len(keys)} Gemini API key(s).")
 
     market_data = fetch_market_alpha_and_news()
     static_bugs, code_bundle = scan_static_code_bugs()
@@ -673,7 +677,7 @@ def run_supervisor():
         ai_code_bugs = ai_json.get("code_bugs") if isinstance(ai_json.get("code_bugs"), list) else []
         profit_tips = ai_json.get("profit_tips") if isinstance(ai_json.get("profit_tips"), list) else []
     else:
-        print(f"[AI SUPERVISOR v9.3.1] Gemini unavailable ({model_used}) — saving deterministic report.")
+        print(f"[AI SUPERVISOR v9.3.2] Gemini unavailable ({model_used}) — saving deterministic report.")
         macro_mode = "NORMAL"
         sentiment = "NEUTRAL"
         health_score = max(40, 100 - (len(static_bugs) * 15) - (len(trading_bugs) * 10))
@@ -717,7 +721,7 @@ def run_supervisor():
     try:
         supabase.table("ai_supervisor_reports").insert(report_row).execute()
         print(
-            f"[AI SUPERVISOR v9.3.1] Saved! Model={model_used} | Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
+            f"[AI SUPERVISOR v9.3.2] Saved! Model={model_used} | Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
             f"Scale={profit_directives['risk_scale']}x | Focus={profit_directives['focus_pairs']} | "
             f"Avoid={profit_directives['avoid_pairs']} | Bugs={len(all_code_bugs)}+{len(trading_bugs)}"
         )
