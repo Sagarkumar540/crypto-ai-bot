@@ -14,7 +14,7 @@ from config_db import (
 )
 from ws_stream import open_realtime_ticker_stream, parse_ws_price_updates
 from exchange_bridge import (
-    fetch_delta_products, audit_orphan_live_positions,
+    fetch_delta_products, audit_orphan_live_positions, fetch_fresh_bid_ask,
     fetch_delta_available_inr, update_live_exchange_sl, send_delta_order
 )
 from market_strategy import (
@@ -172,10 +172,17 @@ def run_single_window(products_map, window_deadline):
                     "action": "EMERGENCY_PAUSE", "pair": pair,
                     "reasoning": data.get("reason", "Feed error") if data else "No data"
                 })
-                # Open-Trade Safety Guard: even during low-volume/wide-spread pauses (e.g. weekend RWA pairs),
-                # still run manage_open_position with live ticker price so SL & >48h Stale Exit can close stuck trades!
+                # Open-Trade Safety Guard: even if snapshot ticker is missing/offline (e.g. halted/blocked RWA pair),
+                # query direct bid/ask first, and for >48h unbooked paper trades fall back to entry_price so bot never stays stuck!
                 if in_trade:
                     fallback_px = float((t_info or {}).get("price") or 0)
+                    if fallback_px <= 0:
+                        fb_bid, fb_ask = fetch_fresh_bid_ask(pair, t_info)
+                        if fb_bid > 0 and fb_ask > 0:
+                            fallback_px = (fb_bid + fb_ask) / 2.0
+                    if fallback_px <= 0 and (not LIVE_TRADING) and entry_dt and not bot.get("tp1_hit"):
+                        if ((now_utc - entry_dt).total_seconds() / 3600.0) >= 48.0:
+                            fallback_px = float(bot.get("entry_price") or 0)
                     if fallback_px > 0:
                         manage_open_position(
                             bot, bots, top_pairs, tickers, fallback_px, fallback_px * 0.012,
