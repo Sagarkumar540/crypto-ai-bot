@@ -11,29 +11,23 @@ from config_db import (
 
 
 def calculate_net_pnl(notional_inr, pnl_pct, exit_is_maker=False, exact_exit_fee_inr=None):
-    """Exact Net P&L including BOTH Entry + Exit fees, 18% GST & Slippage."""
     gross_pnl = notional_inr * (pnl_pct / 100.0)
     entry_fee_with_gst = notional_inr * MAKER_FEE_RATE * (1.0 + GST_RATE)
-
     if exact_exit_fee_inr is not None and exact_exit_fee_inr > 0:
         total_charges = round(entry_fee_with_gst + float(exact_exit_fee_inr), 2)
     else:
         exit_fee_with_gst = notional_inr * (MAKER_FEE_RATE if exit_is_maker else TAKER_FEE_RATE) * (1.0 + GST_RATE)
         slippage = 0.0 if exit_is_maker else (notional_inr * SLIPPAGE_BUFFER)
         total_charges = round(entry_fee_with_gst + exit_fee_with_gst + slippage, 2)
-
     return round(gross_pnl - total_charges, 2), total_charges
 
 
 def delta_signed_request(method, path, payload=None, retries=3):
-    """Rate-limit & 5xx resilient HMAC SHA256 client for Delta Exchange India."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
         return {"success": True, "mode": "PAPER"}
-
     m = method.upper()
     url = DELTA_BASE_URL + path
     body = json.dumps(payload, separators=(",", ":")) if payload else ""
-
     for attempt in range(retries):
         try:
             timestamp = str(int(time.time()))
@@ -43,7 +37,7 @@ def delta_signed_request(method, path, payload=None, retries=3):
                 "api-key": DELTA_API_KEY,
                 "timestamp": timestamp,
                 "signature": signature,
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             }
             if m == "POST":
                 resp = HTTP.post(url, headers=headers, data=body, timeout=8)
@@ -56,10 +50,17 @@ def delta_signed_request(method, path, payload=None, retries=3):
                 time.sleep(0.6 * (attempt + 1))
                 continue
 
+            raw_text = (resp.text or "").strip()
+            if not raw_text:
+                return {"success": False, "error": f"Empty HTTP {resp.status_code} response"}
+
             try:
-                return resp.json()
+                parsed = resp.json()
+                if not isinstance(parsed, dict):
+                    return {"success": False, "error": f"Unexpected JSON type HTTP {resp.status_code}"}
+                return parsed
             except Exception:
-                return {"success": False, "error": f"Non-JSON HTTP {resp.status_code}: {resp.text[:120]}"}
+                return {"success": False, "error": f"Non-JSON HTTP {resp.status_code}: {raw_text[:120]}"}
         except Exception as e:
             if attempt == retries - 1:
                 print(f"Delta API Error ({m} {path}): {e}")
@@ -69,7 +70,6 @@ def delta_signed_request(method, path, payload=None, retries=3):
 
 
 def _extract_position_size(pos_res):
-    """Defensively reads position size whether Delta returns a dict, list, or None."""
     if not pos_res or not pos_res.get("success"):
         return None
     pos_data = pos_res.get("result")
@@ -78,33 +78,31 @@ def _extract_position_size(pos_res):
     if isinstance(pos_data, dict):
         return float(pos_data.get("size") or 0)
     if isinstance(pos_data, list):
-        if not pos_data:
-            return 0.0
         return sum(float(p.get("size") or 0) for p in pos_data if isinstance(p, dict))
     return 0.0
 
 
 def fetch_delta_products():
-    """Fetches exact product_id, contract_value, and tick_size for all Delta Perpetuals."""
     products = {}
     try:
-        res = HTTP.get(f"{DELTA_BASE_URL}/v2/products", timeout=7).json()
-        for p in res.get("result") or []:
-            sym = str(p.get("symbol") or "")
-            ctype = str(p.get("contract_type") or "").lower()
-            if sym.endswith("USD") and ("perpetual" in ctype or sym in FALLBACK_COINS):
-                products[sym] = {
-                    "product_id": p.get("id"),
-                    "contract_value": float(p.get("contract_value") or 0),
-                    "tick_size": float(p.get("tick_size") or 0)
-                }
+        resp = HTTP.get(f"{DELTA_BASE_URL}/v2/products", timeout=7)
+        res = resp.json() if (resp.text or "").strip() else {}
+        if isinstance(res, dict):
+            for p in res.get("result") or []:
+                sym = str(p.get("symbol") or "")
+                ctype = str(p.get("contract_type") or "").lower()
+                if sym.endswith("USD") and ("perpetual" in ctype or sym in FALLBACK_COINS):
+                    products[sym] = {
+                        "product_id": p.get("id"),
+                        "contract_value": float(p.get("contract_value") or 0),
+                        "tick_size": float(p.get("tick_size") or 0),
+                    }
     except Exception as e:
         print(f"Delta products metadata fetch skipped: {e}")
     return products
 
 
 def audit_orphan_live_positions(active_bots):
-    """Live safety check: warns immediately if Delta Exchange has an open position unknown to Supabase."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
         return
     try:
@@ -122,15 +120,14 @@ def audit_orphan_live_positions(active_bots):
 
 
 def fetch_fresh_bid_ask(symbol, fallback_info=None):
-    """Fetches real-time top-of-book bid/ask so LIMIT_MAKER orders don't fail on stale quotes."""
     fb = fallback_info or {}
     fb_px = float(fb.get("price") or 0)
     fb_bid = float(fb.get("bid") or (fb_px * 0.9998))
     fb_ask = float(fb.get("ask") or (fb_px * 1.0002))
     try:
-        res = HTTP.get(f"{DELTA_BASE_URL}/v2/tickers/{symbol}", timeout=4).json()
-        item = res.get("result") or {}
-        quotes = item.get("quotes") or {}
+        resp = HTTP.get(f"{DELTA_BASE_URL}/v2/tickers/{symbol}", timeout=4)
+        res = resp.json() if (resp.text or "").strip() else {}
+        quotes = (res.get("result") or {}).get("quotes") or {} if isinstance(res, dict) else {}
         bid = float(quotes.get("best_bid") or 0)
         ask = float(quotes.get("best_ask") or 0)
         if bid > 0 and ask > 0:
@@ -160,40 +157,30 @@ def fetch_delta_available_inr():
 
 
 def cancel_open_stop_orders(product_id):
-    """Cleans up any lingering reduce-only / bracket stop orders after a position exits."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET or not product_id:
         return
     open_orders = delta_signed_request("GET", f"/v2/orders?product_id={product_id}&state=open")
     for o in ((open_orders or {}).get("result") or []):
-        is_stop = bool(o.get("stop_order_type") or o.get("bracket_order") or str(o.get("order_type", "")).startswith("stop"))
-        if is_stop:
+        if o.get("stop_order_type") or o.get("bracket_order") or str(o.get("order_type", "")).startswith("stop"):
             delta_signed_request("DELETE", "/v2/orders", {"id": o["id"], "product_id": product_id})
 
 
 def sync_live_exchange_fill(symbol, ticker_info, since_dt, close_side, seen_fill_ids=None, seen_order_ids=None):
-    """Aggregates ONLY unseen closing fills after since_dt (clock-skew & TP1/TP2 order-id double-count safe)."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
         return False, None, None, []
-
-    t_info = ticker_info or {}
-    product_id = t_info.get("product_id")
+    product_id = (ticker_info or {}).get("product_id")
     if not product_id:
         return False, None, None, []
-
-    pos_res = delta_signed_request("GET", f"/v2/positions?product_id={product_id}")
-    pos_size = _extract_position_size(pos_res)
+    pos_size = _extract_position_size(delta_signed_request("GET", f"/v2/positions?product_id={product_id}"))
     if pos_size is None or pos_size != 0:
         return False, None, None, []
 
     seen = set(str(x) for x in (seen_fill_ids or []))
     seen_ords = set(str(x) for x in (seen_order_ids or []))
     cutoff_dt = (since_dt - timedelta(seconds=2)) if since_dt else None
-    fills_res = delta_signed_request("GET", f"/v2/fills?product_ids={product_id}&page_size=20")
-    fills = (fills_res or {}).get("result") or []
-    total_sz = 0.0
-    weighted_px_sum = 0.0
-    total_fee_inr = 0.0
-    new_ids = []
+    fills = (delta_signed_request("GET", f"/v2/fills?product_ids={product_id}&page_size=20") or {}).get("result") or []
+
+    total_sz, weighted_px_sum, total_fee_inr, new_ids = 0.0, 0.0, 0.0, []
     if isinstance(fills, list):
         for fill in fills:
             fid = str(fill.get("id") or "")
@@ -203,13 +190,13 @@ def sync_live_exchange_fill(symbol, ticker_info, since_dt, close_side, seen_fill
             f_side = str(fill.get("side") or "").lower()
             f_dt = parse_iso_utc(fill.get("created_at"))
             if f_side == close_side.lower() and (not cutoff_dt or not f_dt or f_dt >= cutoff_dt):
-                fill_price = float(fill.get("price") or 0)
-                fill_size = abs(float(fill.get("size") or 0))
-                commission_usd = abs(float(fill.get("commission") or 0))
-                if fill_price > 0 and fill_size > 0:
-                    total_sz += fill_size
-                    weighted_px_sum += (fill_price * fill_size)
-                    total_fee_inr += commission_usd * get_usd_inr() * (1.0 + GST_RATE)
+                fp = float(fill.get("price") or 0)
+                fs = abs(float(fill.get("size") or 0))
+                comm = abs(float(fill.get("commission") or 0))
+                if fp > 0 and fs > 0:
+                    total_sz += fs
+                    weighted_px_sum += (fp * fs)
+                    total_fee_inr += comm * get_usd_inr() * (1.0 + GST_RATE)
                     if fid:
                         new_ids.append(fid)
 
@@ -219,7 +206,6 @@ def sync_live_exchange_fill(symbol, ticker_info, since_dt, close_side, seen_fill
 
 
 def update_live_exchange_sl(symbol, direction, new_sl_price, ticker_info):
-    """Zero-Gap Exchange SL Update: Places ONE unified reduce_only SL FIRST, then cancels all old stops."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
         return True
     t_info = ticker_info or {}
@@ -227,10 +213,7 @@ def update_live_exchange_sl(symbol, direction, new_sl_price, ticker_info):
     tick_size = t_info.get("tick_size") or 0
     if not product_id or new_sl_price <= 0:
         return False
-
-    pos_res = delta_signed_request("GET", f"/v2/positions?product_id={product_id}")
-    pos_size_f = _extract_position_size(pos_res)
-    pos_size = abs(int(pos_size_f or 0))
+    pos_size = abs(int(_extract_position_size(delta_signed_request("GET", f"/v2/positions?product_id={product_id}")) or 0))
     if pos_size <= 0:
         return False
 
@@ -239,11 +222,10 @@ def update_live_exchange_sl(symbol, direction, new_sl_price, ticker_info):
         o["id"] for o in ((open_orders or {}).get("result") or [])
         if o.get("stop_order_type") or o.get("bracket_order") or str(o.get("order_type", "")).startswith("stop")
     ]
-
     close_side = "sell" if direction == "LONG" else "buy"
     rounded_sl = round_to_tick(new_sl_price, tick_size)
 
-    for attempt in range(2):
+    for _ in range(2):
         new_sl_res = delta_signed_request("POST", "/v2/orders", {
             "product_id": product_id,
             "product_symbol": symbol,
@@ -252,7 +234,7 @@ def update_live_exchange_sl(symbol, direction, new_sl_price, ticker_info):
             "order_type": "market_order",
             "stop_order_type": "stop_loss_order",
             "stop_price": str(rounded_sl),
-            "reduce_only": True
+            "reduce_only": True,
         })
         if new_sl_res and new_sl_res.get("success"):
             for oid in old_stop_ids:
@@ -269,14 +251,16 @@ def send_delta_order(
     price=None, sl_price=None, leverage=2, split_chunks=1, reduce_only=False,
     max_safe_notional=None, bot_balance=None, sl_dist_pct=None, exact_contracts=None
 ):
-    """Production Delta Exchange India Order Bridge (v9.1: Fresh Quotes, Passive Retry, Exact Fee Flag, Order-ID Dedup, Ghost Guard)."""
     if not LIVE_TRADING or not DELTA_API_KEY or not DELTA_API_SECRET:
         return {
-            "success": True, "mode": "PAPER", "filled_ratio": 1.0,
+            "success": True,
+            "mode": "PAPER",
+            "filled_ratio": 1.0,
             "filled_contracts": int(exact_contracts or 0),
-            "filled_price": price, "actual_notional_inr": round(float(notional_inr), 2),
+            "filled_price": price,
+            "actual_notional_inr": round(float(notional_inr), 2),
             "exit_used_market": (order_type != "LIMIT_MAKER"),
-            "order_ids": []
+            "order_ids": [],
         }
 
     t_info = ticker_info or {}
@@ -325,7 +309,7 @@ def send_delta_order(
             "product_symbol": symbol,
             "size": sz,
             "side": side.lower(),
-            "order_type": "limit_order" if order_type == "LIMIT_MAKER" else "market_order"
+            "order_type": "limit_order" if order_type == "LIMIT_MAKER" else "market_order",
         }
         if reduce_only:
             payload["reduce_only"] = True
@@ -340,13 +324,10 @@ def send_delta_order(
         if sl_price and not reduce_only:
             r_sl = round_to_tick(sl_price, tick_size)
             offset = 0.985 if side.lower() == "buy" else 1.015
-            r_sl_lim = round_to_tick(sl_price * offset, tick_size)
             payload["bracket_stop_loss_price"] = str(r_sl)
-            payload["bracket_stop_loss_limit_price"] = str(r_sl_lim)
+            payload["bracket_stop_loss_limit_price"] = str(round_to_tick(sl_price * offset, tick_size))
 
         last_res = delta_signed_request("POST", "/v2/orders", payload)
-
-        # Retry once 1 tick passive if post_only crossed the moving spread
         if order_type == "LIMIT_MAKER" and (not last_res or not last_res.get("success", False)) and tick_size > 0 and not reduce_only:
             passive_px = (maker_px - tick_size) if side.lower() == "buy" else (maker_px + tick_size)
             if passive_px > 0:
@@ -356,8 +337,11 @@ def send_delta_order(
         if not last_res or not last_res.get("success", False):
             if reduce_only and order_type == "LIMIT_MAKER":
                 mkt = delta_signed_request("POST", "/v2/orders", {
-                    "product_symbol": symbol, "size": sz, "side": side.lower(),
-                    "order_type": "market_order", "reduce_only": True
+                    "product_symbol": symbol,
+                    "size": sz,
+                    "side": side.lower(),
+                    "order_type": "market_order",
+                    "reduce_only": True,
                 })
                 if mkt and mkt.get("success"):
                     used_market_fallback = True
@@ -375,11 +359,8 @@ def send_delta_order(
             placed_order_ids.append(str(order_id))
 
         if order_type == "LIMIT_MAKER" and order_id:
-            # Wait up to 4s for entry maker fill (2s for exits before falling back to market)
             max_waits = 1 if reduce_only else 2
-            ord_res = {}
-            state = ""
-            unfilled = sz
+            ord_res, state, unfilled = {}, "", sz
             for _ in range(max_waits):
                 time.sleep(2.0)
                 chk = delta_signed_request("GET", f"/v2/orders/{order_id}")
@@ -388,24 +369,24 @@ def send_delta_order(
                 unfilled = int(float(ord_res.get("unfilled_size") or 0))
                 if state == "closed" or unfilled == 0:
                     break
-
             if state != "closed" and unfilled > 0 and product_id:
                 delta_signed_request("DELETE", "/v2/orders", {"id": order_id, "product_id": product_id})
                 post_chk = delta_signed_request("GET", f"/v2/orders/{order_id}")
                 if post_chk and post_chk.get("success") and post_chk.get("result"):
                     ord_res = post_chk["result"]
                     unfilled = int(float(ord_res.get("unfilled_size") or unfilled))
-
             exec_sz = max(0, sz - unfilled)
             if exec_sz > 0:
                 apx = float(ord_res.get("average_fill_price") or maker_px or ref_price)
                 filled_contracts += exec_sz
                 weighted_px_total += (apx * exec_sz)
-
             if reduce_only and unfilled > 0:
                 mkt = delta_signed_request("POST", "/v2/orders", {
-                    "product_symbol": symbol, "size": unfilled, "side": side.lower(),
-                    "order_type": "market_order", "reduce_only": True
+                    "product_symbol": symbol,
+                    "size": unfilled,
+                    "side": side.lower(),
+                    "order_type": "market_order",
+                    "reduce_only": True,
                 })
                 if mkt and mkt.get("success"):
                     used_market_fallback = True
@@ -422,10 +403,11 @@ def send_delta_order(
 
     if filled_contracts > 0:
         avg_fill_px = weighted_px_total / filled_contracts
-        if contract_val > 0 and avg_fill_px > 0:
-            actual_notional = round(filled_contracts * avg_fill_px * contract_val * get_usd_inr(), 2)
-        else:
-            actual_notional = round(filled_contracts * one_lot_inr, 2)
+        actual_notional = (
+            round(filled_contracts * avg_fill_px * contract_val * get_usd_inr(), 2)
+            if (contract_val > 0 and avg_fill_px > 0)
+            else round(filled_contracts * one_lot_inr, 2)
+        )
         return {
             "success": True,
             "filled_contracts": filled_contracts,
@@ -435,6 +417,6 @@ def send_delta_order(
             "chunks_used": chunks,
             "exit_used_market": used_market_fallback,
             "order_ids": placed_order_ids,
-            "raw": last_res
+            "raw": last_res,
         }
     return {"success": False, "error": "Unfilled limit order cancelled cleanly"}
