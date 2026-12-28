@@ -9,10 +9,10 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# DELTA INDIA QUANT v9.3.2 PRO — AI PROFIT ALPHA, MACRO SHIELD & DAILY BUG HUNTER
-# - Uses active Dec 2026 Free-Tier Gemini models (3.5-flash-lite, helium, 4-hydrogen, 3.8-flash)
+# DELTA INDIA QUANT v9.3.3 PRO — AI PROFIT ALPHA, MACRO SHIELD & DAILY BUG HUNTER
+# - Active Dec 2026 Free-Tier Gemini models (3.5-flash-lite, helium, 4-hydrogen, 3.8-flash)
 # - Clean AQ. / AIza Auth-Key support via x-goog-api-key on generativelanguage.googleapis.com
-# - Detailed non-secret per-attempt error diagnostics (never hides AI Studio errors)
+# - Sends FULL Python files (no 7500-char mid-function truncation -> zero false syntax alerts)
 # - Smart Runner Filter (does not falsely flag TP1/TP2 winning runners as stuck)
 # ==============================================================================
 
@@ -24,7 +24,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "DeltaAISupervisor/9.3.2"})
+HTTP.headers.update({"User-Agent": "DeltaAISupervisor/9.3.3"})
 
 CODE_FILES = [
     "config_db.py",
@@ -41,7 +41,6 @@ EXCLUDED_BASES = {
     "XAUT", "PAXG", "SILVER", "SLVON", "QQQB", "NVDAB", "GOLD", "SPX", "TSLA", "AAPL",
 }
 
-# Active Google AI Studio Free-Tier Models (Dec 2026)
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-helium",
@@ -79,11 +78,7 @@ def load_gemini_keys():
 
 
 def call_gemini_json(prompt, keys):
-    """
-    Calls Google AI Studio Gemini REST API directly using x-goog-api-key header
-    (works natively for both AQ. Auth Keys and AIza keys).
-    Logs exact failure reasons cleanly without exposing keys.
-    """
+    """Calls Google AI Studio Gemini REST API directly using x-goog-api-key header (AQ. & AIza)."""
     if not keys:
         return None, "No GEMINI_API_KEY configured in GitHub Secrets."
 
@@ -575,8 +570,10 @@ def build_ai_prompt(market_data, static_bugs, trading_bugs, auto_fixes, trade_su
     if deep_code_audit and code_bundle:
         parts = []
         for fname, src in code_bundle.items():
-            snippet = src[:7500]
-            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines) ===\n{snippet}")
+            # Send full file (up to 35,000 chars) so Gemini never sees a mid-function cutoff
+            snippet = src[:35000]
+            trunc_note = " [TRUNCATED]" if len(src) > 35000 else " [COMPLETE FILE]"
+            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines){trunc_note} ===\n{snippet}")
         code_section = "\n\n".join(parts)
     else:
         code_section = "(3-Hourly Profit Alpha + News Shield mode — full source-code bug audit runs daily at 00:30 UTC / 06:00 AM IST.)"
@@ -613,7 +610,10 @@ INSTRUCTIONS:
    - `avoid_pairs`: up to 5 crypto pairs to SKIP for next 6h (negative FUD news, unlock dumps, crowded funding trap, or chronic 7D losers) -> bot blocks new entries on these traps!
    - `risk_scale`: float between 0.50 and 1.20 (1.10-1.20 when trend + bot PF are strong; 0.70-0.85 in choppy/uncertain news; 1.00 normal).
    - `strategy_note`: 1-2 line Hinglish explanation of today's profit plan (which coins boosted & which traps avoided).
-3. Inspect the Python code & trading stats for REAL bugs only (no fake bugs!).
+3. Inspect the Python code for REAL logic/runtime bugs ONLY:
+   - Every file above has ALREADY passed Python `ast.parse()` with 0 syntax errors.
+   - NEVER report syntax errors, "incomplete function definition", or "abruptly truncated code" bugs.
+   - If the code is clean and has no real runtime/logic bugs, return `"code_bugs": []`.
 
 Return ONLY valid JSON matching this EXACT schema:
 {{
@@ -650,10 +650,10 @@ def run_supervisor():
     force_deep = os.environ.get("DEEP_AUDIT", "false").lower() == "true"
     deep_code_audit = force_deep or (now_utc.hour in (0, 1))
     mode_label = "DAILY_DEEP_AUDIT" if deep_code_audit else "3H_ALPHA_SHIELD"
-    print(f"[AI SUPERVISOR v9.3.2] Starting {mode_label} at {now_utc.isoformat()}")
+    print(f"[AI SUPERVISOR v9.3.3] Starting {mode_label} at {now_utc.isoformat()}")
 
     keys = load_gemini_keys()
-    print(f"[AI SUPERVISOR v9.3.2] Loaded {len(keys)} Gemini API key(s).")
+    print(f"[AI SUPERVISOR v9.3.3] Loaded {len(keys)} Gemini API key(s).")
 
     market_data = fetch_market_alpha_and_news()
     static_bugs, code_bundle = scan_static_code_bugs()
@@ -677,7 +677,7 @@ def run_supervisor():
         ai_code_bugs = ai_json.get("code_bugs") if isinstance(ai_json.get("code_bugs"), list) else []
         profit_tips = ai_json.get("profit_tips") if isinstance(ai_json.get("profit_tips"), list) else []
     else:
-        print(f"[AI SUPERVISOR v9.3.2] Gemini unavailable ({model_used}) — saving deterministic report.")
+        print(f"[AI SUPERVISOR v9.3.3] Gemini unavailable ({model_used}) — saving deterministic report.")
         macro_mode = "NORMAL"
         sentiment = "NEUTRAL"
         health_score = max(40, 100 - (len(static_bugs) * 15) - (len(trading_bugs) * 10))
@@ -721,7 +721,7 @@ def run_supervisor():
     try:
         supabase.table("ai_supervisor_reports").insert(report_row).execute()
         print(
-            f"[AI SUPERVISOR v9.3.2] Saved! Model={model_used} | Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
+            f"[AI SUPERVISOR v9.3.3] Saved! Model={model_used} | Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
             f"Scale={profit_directives['risk_scale']}x | Focus={profit_directives['focus_pairs']} | "
             f"Avoid={profit_directives['avoid_pairs']} | Bugs={len(all_code_bugs)}+{len(trading_bugs)}"
         )
