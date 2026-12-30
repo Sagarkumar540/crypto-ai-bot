@@ -28,10 +28,6 @@ from trade_manager import (
 
 
 def fetch_ai_supervisor_directives(now_utc):
-    """
-    Reads latest valid (<=6h) AI Supervisor report from Supabase.
-    Safe fallback to NORMAL/1.0x if table doesn't exist, expired, or offline.
-    """
     default = {
         "macro_mode": "NORMAL",
         "direction_bias": "NEUTRAL",
@@ -172,8 +168,6 @@ def run_single_window(products_map, window_deadline):
                     "action": "EMERGENCY_PAUSE", "pair": pair,
                     "reasoning": data.get("reason", "Feed error") if data else "No data"
                 })
-                # Open-Trade Safety Guard: even if snapshot ticker is missing/offline (e.g. halted/blocked RWA pair),
-                # query direct bid/ask first, and for >48h unbooked paper trades fall back to entry_price so bot never stays stuck!
                 if in_trade:
                     fallback_px = float((t_info or {}).get("price") or 0)
                     if fallback_px <= 0:
@@ -266,7 +260,6 @@ def run_single_window(products_map, window_deadline):
             if direction == "SHORT" and daily_stats["shock_pause_short"]:
                 continue
 
-            # AI Supervisor Macro Shield & Trap-Coin Filter (v9.3 Pro)
             if pair in ai_dir["avoid_pairs"]:
                 continue
             if direction == "LONG" and ai_dir["macro_mode"] == "PAUSE_LONG":
@@ -286,7 +279,6 @@ def run_single_window(products_map, window_deadline):
                 streak_mult = get_bot_streak_risk_mult(evo_mem)
                 risk_mode = "SURVIVAL" if in_survival else ("SOFT_BRAKE" if (daily_risk_mult < 1.0 or streak_mult < 1.0) else "STANDARD")
 
-                # AI Profit Alpha Risk Scaling (focus boost 1.20x + bias align + macro half-risk, strictly capped <= 1.50%)
                 ai_mult = ai_dir["risk_scale"]
                 if ai_dir["macro_mode"] == "CAUTION_HALF_RISK":
                     ai_mult = min(ai_mult, 0.50)
@@ -432,6 +424,7 @@ def run_single_window(products_map, window_deadline):
     last_db_refresh = time.monotonic()
     last_live_sync = time.monotonic()
     last_ping_ts = time.monotonic()
+    last_tick_ts = time.monotonic()
 
     try:
         while time.monotonic() < window_deadline:
@@ -479,33 +472,57 @@ def run_single_window(products_map, window_deadline):
                         last_ping_ts = time.monotonic()
 
                     raw_msg = ws.read_message()
-                    if not raw_msg:
-                        time.sleep(0.05)
-                        continue
-                    tick_updates = parse_ws_price_updates(raw_msg, stream_type, wanted_pairs)
-                    for pair, upd in tick_updates.items():
-                        live_px = upd["price"]
-                        if pair in tickers:
-                            tickers[pair]["price"] = live_px
-                            if upd["bid"] > 0:
-                                tickers[pair]["bid"] = upd["bid"]
-                            if upd["ask"] > 0:
-                                tickers[pair]["ask"] = upd["ask"]
-                        else:
-                            tickers[pair] = {"price": live_px, "bid": upd["bid"], "ask": upd["ask"]}
+                    if raw_msg:
+                        tick_updates = parse_ws_price_updates(raw_msg, stream_type, wanted_pairs)
+                        if tick_updates:
+                            last_tick_ts = time.monotonic()
+                            for pair, upd in tick_updates.items():
+                                live_px = upd["price"]
+                                if pair in tickers:
+                                    tickers[pair]["price"] = live_px
+                                    if upd["bid"] > 0:
+                                        tickers[pair]["bid"] = upd["bid"]
+                                    if upd["ask"] > 0:
+                                        tickers[pair]["ask"] = upd["ask"]
+                                else:
+                                    tickers[pair] = {"price": live_px, "bid": upd["bid"], "ask": upd["ask"]}
 
-                        atr_val = pair_atr_cache.get(pair, live_px * 0.012)
-                        for bot in list(open_bots):
-                            if bot["pair"] == pair and bot.get("in_trade"):
-                                manage_open_position(
-                                    bot, bots, top_pairs, tickers, live_px, atr_val,
-                                    bot_daily_pnl, active_trade_pairs
-                                )
+                                atr_val = pair_atr_cache.get(pair, live_px * 0.012)
+                                for bot in list(open_bots):
+                                    if bot["pair"] == pair and bot.get("in_trade"):
+                                        manage_open_position(
+                                            bot, bots, top_pairs, tickers, live_px, atr_val,
+                                            bot_daily_pnl, active_trade_pairs
+                                        )
+                    else:
+                        # 15-Second Silent-Stream Watchdog: never let WS stall silently!
+                        if (time.monotonic() - last_tick_ts) >= 15.0:
+                            live_tickers, live_top = fetch_live_market_snapshot(products_map)
+                            tickers.update(live_tickers)
+                            for bot in list(open_bots):
+                                if not bot.get("in_trade"):
+                                    continue
+                                pair = bot["pair"]
+                                t_info = tickers.get(pair)
+                                if t_info and t_info.get("price", 0) > 0:
+                                    px = t_info["price"]
+                                    atr_val = pair_atr_cache.get(pair, px * 0.012)
+                                    manage_open_position(
+                                        bot, bots, live_top, tickers, px, atr_val,
+                                        bot_daily_pnl, active_trade_pairs
+                                    )
+                            ws.close()
+                            ws, stream_type = open_realtime_ticker_stream(wanted_pairs)
+                            last_tick_ts = time.monotonic()
+                            last_ping_ts = time.monotonic()
+                        else:
+                            time.sleep(0.05)
                 except Exception as ws_err:
                     print(f"WebSocket reconnecting: {ws_err}")
                     ws.close()
                     ws, stream_type = open_realtime_ticker_stream(wanted_pairs)
                     last_ping_ts = time.monotonic()
+                    last_tick_ts = time.monotonic()
                     time.sleep(0.5)
             else:
                 time.sleep(2.0)
