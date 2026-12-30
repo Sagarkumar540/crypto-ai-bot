@@ -7,7 +7,7 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# 1. CLOUD & DELTA EXCHANGE INDIA LIFETIME CONFIGURATION (v9.3.1 AUTONOMOUS MASTER)
+# 1. CLOUD & DELTA EXCHANGE INDIA LIFETIME CONFIGURATION (v9.4 REAL-PARITY MASTER)
 # ==============================================================================
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
@@ -24,8 +24,8 @@ if LIVE_TRADING and (not DELTA_API_KEY or not DELTA_API_SECRET):
 
 FALLBACK_USD_INR = float(os.environ.get("USD_INR_RATE", "86.0"))
 
-# 55-minute continuous relay window (3300s) with 5-minute scan intervals (300s)
-MAX_CYCLE_SECONDS = int(os.environ.get("MAX_CYCLE_SECONDS", "3300"))
+# 5.5-hour continuous relay window (19800s) with 5-minute scan intervals (300s)
+MAX_CYCLE_SECONDS = int(os.environ.get("MAX_CYCLE_SECONDS", "19800"))
 SCAN_INTERVAL_SECONDS = int(os.environ.get("SCAN_INTERVAL_SECONDS", "300"))
 WS_DB_REFRESH_SECONDS = 30.0
 WS_PING_INTERVAL_SECONDS = 20.0
@@ -35,13 +35,14 @@ DELTA_BASE_URL = "https://api.india.delta.exchange"
 BINANCE_BASE_URL = "https://api.binance.com"
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/9.3"})
+HTTP.headers.update({"User-Agent": "DeltaAutonomousQuantBrain/9.4"})
 
-# Delta Exchange India Fee Structure
-MAKER_FEE_RATE = 0.0002
-TAKER_FEE_RATE = 0.0005
-GST_RATE = 0.18
-SLIPPAGE_BUFFER = 0.0003
+# Delta Exchange India Real Fee, GST, Slippage & Funding Parity
+MAKER_FEE_RATE = 0.0002             # 0.02% Post-Only Limit Entry / TP1 / TP2
+TAKER_FEE_RATE = 0.0005             # 0.05% Market Stop-Loss / Emergency Exit
+GST_RATE = 0.18                     # 18% GST on Exchange Fees
+SLIPPAGE_BUFFER = 0.0005            # 0.05% Realistic Market Stop-Loss Slippage
+DEFAULT_FUNDING_RATE_8H = 0.0001    # 0.01% fallback per 8h settlement if ticker funding=0
 
 # Lifetime Protection, Autonomous Liquidity Rotation & Self-Scaling Constants
 MAX_FLEET_BOTS = 15
