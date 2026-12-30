@@ -2,7 +2,7 @@ name: 24x7 Crypto AI Bot
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -12,19 +12,37 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 62
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-      - run: pip install requests supabase
-      - env:
+          python-version: '3.11'
+      - run: pip install --quiet requests supabase
+      - name: Run 5.5-Hour Real-Time Trading Engine
+        env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           DELTA_API_KEY: ${{ secrets.DELTA_API_KEY }}
           DELTA_API_SECRET: ${{ secrets.DELTA_API_SECRET }}
           LIVE_TRADING: ${{ secrets.LIVE_TRADING }}
-          MAX_CYCLE_SECONDS: "3300"
+          MAX_CYCLE_SECONDS: "19800"
           SCAN_INTERVAL_SECONDS: "300"
         run: python bot_engine.py
+
+      - name: Auto-Relay Next 24x7 Cycle (Zero Cron Dependency)
+        if: always() && !cancelled()
+        env:
+          BOT_PAT: ${{ secrets.BOT_PAT }}
+        run: |
+          if [ -n "$BOT_PAT" ]; then
+            curl -sS -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $BOT_PAT" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/run_bot.yml/dispatches" \
+              -d '{"ref":"main"}'
+            echo "Next 24x7 cycle triggered automatically!"
+          else
+            echo "BOT_PAT secret missing - falling back to cron schedule."
+          fi
