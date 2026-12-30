@@ -10,16 +10,20 @@ from config_db import (
 )
 
 
-def calculate_net_pnl(notional_inr, pnl_pct, exit_is_maker=False, exact_exit_fee_inr=None):
+def calculate_net_pnl(notional_inr, pnl_pct, exit_is_maker=False, exact_exit_fee_inr=None, funding_fee_inr=0.0):
+    """Exact Net P&L after Entry+Exit Fees, 18% GST, Market Slippage & 8h Perpetual Funding Fee."""
     gross_pnl = notional_inr * (pnl_pct / 100.0)
     entry_fee_with_gst = notional_inr * MAKER_FEE_RATE * (1.0 + GST_RATE)
     if exact_exit_fee_inr is not None and exact_exit_fee_inr > 0:
-        total_charges = round(entry_fee_with_gst + float(exact_exit_fee_inr), 2)
+        trade_charges = entry_fee_with_gst + float(exact_exit_fee_inr)
     else:
         exit_fee_with_gst = notional_inr * (MAKER_FEE_RATE if exit_is_maker else TAKER_FEE_RATE) * (1.0 + GST_RATE)
         slippage = 0.0 if exit_is_maker else (notional_inr * SLIPPAGE_BUFFER)
-        total_charges = round(entry_fee_with_gst + exit_fee_with_gst + slippage, 2)
-    return round(gross_pnl - total_charges, 2), total_charges
+        trade_charges = entry_fee_with_gst + exit_fee_with_gst + slippage
+    fund = float(funding_fee_inr or 0.0)
+    total_charges = round(max(0.0, trade_charges + fund), 2)
+    net_pnl = round(gross_pnl - trade_charges - fund, 2)
+    return net_pnl, total_charges
 
 
 def delta_signed_request(method, path, payload=None, retries=3):
