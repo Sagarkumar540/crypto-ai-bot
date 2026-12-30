@@ -2,9 +2,9 @@ import time
 from datetime import datetime, timezone, timedelta
 from config_db import (
     supabase, LIVE_TRADING, MAX_FLEET_BOTS, LIQUIDITY_SCAN_POOL,
-    CORE_ANCHOR_PAIRS, STABLECOIN_BASES, ROTATION_DROP_RANK,
-    ROTATION_MIN_STAY_HOURS, QUARANTINE_HOURS, AUTO_SWAP_CONSEC_SLS,
-    SHOCK_SL_COUNT, SHOCK_WINDOW_MIN, SHOCK_PAUSE_MIN,
+    CORE_ANCHOR_PAIRS, STABLECOIN_BASES, DEFAULT_FUNDING_RATE_8H,
+    ROTATION_DROP_RANK, ROTATION_MIN_STAY_HOURS, QUARANTINE_HOURS,
+    AUTO_SWAP_CONSEC_SLS, SHOCK_SL_COUNT, SHOCK_WINDOW_MIN, SHOCK_PAUSE_MIN,
     CONSECUTIVE_SL_PAUSE_HOURS, BOT_DAILY_CIRCUIT_LOSS_PCT,
     BOT_CIRCUIT_PAUSE_HOURS, ZOMBIE_HOURS, SURVIVAL_MIN_BALANCE,
     PEAK_DB_STEP_PCT, get_usd_inr, get_capital_tier, log_decision,
@@ -19,7 +19,6 @@ from market_strategy import record_evolution_trade, update_survival_state
 
 
 def is_pair_affordable_for_bot(pair, tickers, balance=None, tier=None):
-    """Ensures a bot never auto-rotates into a coin whose 1-lot minimum exceeds its live balance/risk."""
     t_info = (tickers or {}).get(pair)
     if not t_info or float(t_info.get("price") or 0) <= 0:
         return False
@@ -50,14 +49,6 @@ def pick_strictly_unused_pair(all_bots, top_pairs, pool_depth=MAX_FLEET_BOTS, ti
 
 
 def maybe_auto_rotate_pair(bot, all_bots, top_pairs, tickers, tier, evo_mem, now_ts):
-    """
-    Autonomous Institutional Liquidity & Performance Coin Rotator (v9.3.1):
-    1. Blocked RWA/Stock/Stablecoin Pair -> Instant migration to Pure Crypto.
-    2. Duplicate Pair Self-Heal -> Instant swap so 1-Coin = 1-Bot never breaks.
-    3. Broken/Offline/Wide-Spread Coin -> Instant swap into Top-15 liquid pair.
-    4. Chronic Bleeder -> 72h Quarantine + Auto-Swap.
-    5. Institutional Liquidity Shift -> Auto-Swap.
-    """
     if bot.get("in_trade"):
         return bot["pair"], False, evo_mem
 
@@ -285,7 +276,24 @@ def finalize_full_exit(bot, all_bots, top_pairs, tickers, exact_exit_price, reas
         pnl_pct = ((entry_price - exact_exit_price) / entry_price) * 100.0
 
     chunk_notional = full_notional * (remaining_pct / 100.0)
-    net_pnl, charges = calculate_net_pnl(chunk_notional, pnl_pct, exit_is_maker=exit_is_maker, exact_exit_fee_inr=exact_exit_fee_inr)
+
+    # Real 8-Hour Perpetual Funding Fee Parity (Paper Mode matches Live Delta Perpetuals)
+    funding_fee_inr = 0.0
+    entry_dt_exit = parse_iso_utc(bot.get("entry_time"))
+    if (not LIVE_TRADING) and entry_dt_exit:
+        hrs_held = max(0.0, (datetime.now(timezone.utc) - entry_dt_exit).total_seconds() / 3600.0)
+        funding_cycles = int(hrs_held // 8.0)
+        if funding_cycles > 0:
+            raw_fr = float(t_info.get("funding_rate") or 0.0)
+            rate_dec = (raw_fr / 100.0) if abs(raw_fr) > 1e-6 else DEFAULT_FUNDING_RATE_8H
+            rate_dec = max(-0.001, min(0.001, rate_dec))
+            signed_rate = rate_dec if direction == "LONG" else (-rate_dec)
+            funding_fee_inr = round(chunk_notional * signed_rate * funding_cycles, 2)
+
+    net_pnl, charges = calculate_net_pnl(
+        chunk_notional, pnl_pct, exit_is_maker=exit_is_maker,
+        exact_exit_fee_inr=exact_exit_fee_inr, funding_fee_inr=funding_fee_inr
+    )
 
     if not LIVE_TRADING and net_pnl < -(balance * 0.90):
         net_pnl = -round(balance * 0.90, 2)
@@ -475,7 +483,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
         finalize_full_exit(bot, all_bots, top_pairs, tickers, exact_sl_exit, label, bot_daily_pnl, active_trade_pairs, is_zombie=False)
         return
 
-    # 2. 36-Hour Flat Zombie Killer + 48-Hour Hard Stale Exit (only if TP1 NOT hit yet)
+    # 36-Hour Flat Zombie Killer + 48-Hour Hard Stale Exit (only if TP1 NOT hit yet)
     if entry_dt and not tp1_hit:
         hours_open = (datetime.now(timezone.utc) - entry_dt).total_seconds() / 3600.0
         if hours_open >= ZOMBIE_HOURS and (-0.5 <= pnl_pct <= 0.8):
@@ -494,6 +502,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
 
     be_price = entry_price * (1.0020 if direction == "LONG" else 0.9980)
 
+    # Stage 1: TP1 Hit -> Instant 40% Book + Move SL to Breakeven (+0.20%)
     tp1_reached = (eff_high >= tp1_price) if direction == "LONG" else (eff_low <= tp1_price)
     if tp1_reached and not tp1_hit:
         if can_partial_split and remaining_pct > 60:
@@ -554,9 +563,12 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                 sl_moved = True
             updates.update({"tp1_hit": True, "evolution_memory": evo_mem})
 
+    # Stage 2: TP2 Hit -> Instant 30% Book + Move SL directly up to TP1 price (+1.35R Profit Lock!)
     tp2_reached = (eff_high >= tp2_price) if direction == "LONG" else (eff_low <= tp2_price)
     if tp2_reached and not tp2_hit:
-        lock_sl = entry_price + (0.85 * r_dist) if direction == "LONG" else entry_price - (0.85 * r_dist)
+        lock_sl = tp1_price if tp1_price > 0 else (
+            entry_price + (1.35 * r_dist) if direction == "LONG" else entry_price - (1.35 * r_dist)
+        )
         if can_partial_split and ((not LIVE_TRADING and remaining_pct > 30) or (LIVE_TRADING and open_contracts >= 2)):
             tp2_lots = max(1, min(open_contracts - 1, int(init_contracts * 0.30))) if LIVE_TRADING else None
             chunk_frac = (tp2_lots / max(init_contracts, 1)) if LIVE_TRADING else 0.30
@@ -613,6 +625,7 @@ def manage_open_position(bot, all_bots, top_pairs, tickers, live_price, atr, bot
                 sl_moved = True
             updates.update({"tp2_hit": True, "evolution_memory": evo_mem})
 
+    # Stage 3: Wide ATR Trailing Stop (only trails ABOVE TP1 lock for LONG / BELOW TP1 lock for SHORT)
     if tp2_hit and atr > 0:
         trail_dist = max(atr * 1.6, live_price * 0.015)
         new_trail = (live_price - trail_dist) if direction == "LONG" else (live_price + trail_dist)
