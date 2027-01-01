@@ -223,11 +223,11 @@ def update_survival_state(evo_mem, new_balance, new_ath):
 
 def evaluate_entry_signal(pair, data, evo_mem, tier, market_ctx, sniper_mode=False):
     """
-    Quant v9.5 Sniper Entry Engine:
+    Quant v9.5 Sniper Entry Engine (Strict "When NOT to Enter" Quality Gate):
     - Preserves all 4 proven setups (Trending Pullback/Breakout, Fresh Shift, Ranging Bounce, Manipulation Sweep)
     - Eliminates dead-volume holiday fakes (vol_ratio >= 0.85) & weak chasing entries
-    - Blocks blind counter-trend gambling unless confirmed by high-volume liquidity sweep
-    - Rejects stretched/volatile setups requiring >2.05% SL (permanently kills the -2.8% SL trap!)
+    - Blocks blind counter-trend gambling & buying right under resistance / shorting into support
+    - Rejects stretched/volatile setups needing >2.05% SL (permanently kills the -2.8% SL trap!)
     """
     if data["spread_pct"] > tier["max_spread_pct"]:
         return None
@@ -356,7 +356,7 @@ def evaluate_entry_signal(pair, data, evo_mem, tier, market_ctx, sniper_mode=Fal
     if (direction == "LONG" and market_ctx.get("flash_down")) or (direction == "SHORT" and market_ctx.get("flash_up")):
         return None
 
-    # Anti-2.8% SL Trap: if coin's natural stop needs >2.05% SL, SKIP it instead of gambling!
+    # Anti-2.8% SL Trap: if coin needs >2.05% SL, SKIP it instead of gambling!
     min_sl_floor = 0.0135 if pair in ("BTCUSD", "ETHUSD") else 0.0155
     atr_sl_dist = (atr * (1.50 if regime == "High_Volatility" else 1.25)) / price
     struct_sl_dist = (
