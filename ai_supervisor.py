@@ -9,12 +9,10 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# DELTA INDIA QUANT v9.5 PRO — "HYPOTHALAMUS" MASTER GATEKEEPER & BUG HUNTER
-# - Preserves 100% of v9.3.3 features (AQ./AIza keys, full-file audit, auto-heal)
-# - Selective Hypothalamus Modes (NO blanket PAUSE_ALL that kills profitable trades!):
+# DELTA INDIA QUANT v9.5 PRO — HYPOTHALAMUS GATEKEEPER & DAILY BUG HUNTER
+# - AQ./AIza multi-key rotation, full-file AST scan, safe DB auto-heal
+# - Selective Hypothalamus modes (NO blanket PAUSE_ALL):
 #   NORMAL | SNIPER_ONLY | CAUTION_HALF_RISK | PAUSE_LONG | PAUSE_SHORT
-# - Auto-blocks chronic bleeding coins & promotes strongest live momentum coins
-#   so idle bots automatically rotate into profitable coins!
 # ==============================================================================
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
@@ -23,18 +21,12 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY environment variables.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
 HTTP = requests.Session()
 HTTP.headers.update({"User-Agent": "DeltaAISupervisor/9.5"})
 
 CODE_FILES = [
-    "config_db.py",
-    "ws_stream.py",
-    "exchange_bridge.py",
-    "market_data.py",
-    "market_strategy.py",
-    "trade_manager.py",
-    "bot_engine.py",
+    "config_db.py", "ws_stream.py", "exchange_bridge.py",
+    "market_data.py", "market_strategy.py", "trade_manager.py", "bot_engine.py",
 ]
 
 EXCLUDED_BASES = {
@@ -55,18 +47,13 @@ NEWS_RSS_FEEDS = [
     ("CoinTelegraph", "https://cointelegraph.com/rss"),
 ]
 
-VALID_MACRO_MODES = {
-    "NORMAL", "SNIPER_ONLY", "CAUTION_HALF_RISK", "PAUSE_LONG", "PAUSE_SHORT"
-}
+VALID_MACRO_MODES = {"NORMAL", "SNIPER_ONLY", "CAUTION_HALF_RISK", "PAUSE_LONG", "PAUSE_SHORT"}
 VALID_BIASES = {"BULLISH", "BEARISH", "NEUTRAL"}
 
 
 def load_gemini_keys():
     keys = []
-    for env_name in (
-        "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3",
-        "GEMINI_API_KEY", "GEMINI_API_KEYS",
-    ):
+    for env_name in ("GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY", "GEMINI_API_KEYS"):
         raw_val = os.environ.get(env_name, "").strip()
         if not raw_val:
             continue
@@ -80,19 +67,11 @@ def load_gemini_keys():
 def call_gemini_json(prompt, keys):
     if not keys:
         return None, "No GEMINI_API_KEY configured in GitHub Secrets."
-
-    last_err = "Unknown Gemini API error"
-    first_err = None
-    fence = "`" * 3
+    last_err, first_err, fence = "Unknown Gemini API error", None, "`" * 3
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-            "maxOutputTokens": 4096,
-        },
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": 4096},
     }
-
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         for idx, api_key in enumerate(keys, start=1):
@@ -104,8 +83,7 @@ def call_gemini_json(prompt, keys):
                     timeout=55,
                 )
                 if resp.status_code == 200:
-                    data = resp.json()
-                    cands = data.get("candidates") or []
+                    cands = resp.json().get("candidates") or []
                     if not cands:
                         last_err = f"{model} Key#{idx}: empty candidates"
                         continue
@@ -119,23 +97,21 @@ def call_gemini_json(prompt, keys):
                         if raw_text.endswith(fence):
                             raw_text = raw_text[:-3]
                     return json.loads(raw_text.strip()), f"{model} (AIStudio Key #{idx})"
-                else:
-                    err_msg = ""
-                    try:
-                        err_msg = str((resp.json().get("error") or {}).get("message") or "")[:120]
-                    except Exception:
-                        pass
-                    last_err = f"{model} Key#{idx}: HTTP {resp.status_code}" + (f" ({err_msg})" if err_msg else "")
-                    if not first_err:
-                        first_err = last_err
-                    if resp.status_code in (429, 503):
-                        time.sleep(1.0)
+                err_msg = ""
+                try:
+                    err_msg = str((resp.json().get("error") or {}).get("message") or "")[:120]
+                except Exception:
+                    pass
+                last_err = f"{model} Key#{idx}: HTTP {resp.status_code}" + (f" ({err_msg})" if err_msg else "")
+                if not first_err:
+                    first_err = last_err
+                if resp.status_code in (429, 503):
+                    time.sleep(1.0)
             except Exception as e:
                 last_err = f"{model} Key#{idx}: {str(e)[:120]}"
                 if not first_err:
                     first_err = last_err
                 time.sleep(0.5)
-
     return None, (first_err or last_err)
 
 
@@ -166,9 +142,8 @@ def fetch_market_alpha_and_news():
     try:
         r = HTTP.get("https://api.india.delta.exchange/v2/tickers", timeout=10)
         if r.status_code == 200:
-            rows = r.json().get("result") or []
             perps = []
-            for item in rows:
+            for item in (r.json().get("result") or []):
                 sym = str(item.get("symbol") or "").upper()
                 ctype = str(item.get("contract_type") or "").lower()
                 if "perpetual" not in ctype or not is_clean_crypto_pair(sym):
@@ -193,7 +168,6 @@ def fetch_market_alpha_and_news():
                 if sym == "BTCUSD":
                     result["btc_24h_pct"] = round(chg, 2)
                     result["btc_funding"] = round(funding, 4)
-
             perps.sort(key=lambda x: x["vol_m_usd"], reverse=True)
             top20 = perps[:20]
             result["top_movers"] = top20
@@ -232,14 +206,12 @@ def fetch_market_alpha_and_news():
 
 
 def scan_static_code_bugs():
-    findings = []
-    code_bundle = {}
+    findings, code_bundle = [], {}
     for fname in CODE_FILES:
         if not os.path.exists(fname):
             findings.append({
                 "file": fname, "severity": "HIGH", "title": "Missing required bot module",
-                "details": f"{fname} was not found in repository root.",
-                "suggested_fix": f"Restore {fname} to main branch.",
+                "details": f"{fname} not found in repo root.", "suggested_fix": f"Restore {fname} to main branch.",
             })
             continue
         try:
@@ -248,7 +220,7 @@ def scan_static_code_bugs():
         except Exception as e:
             findings.append({
                 "file": fname, "severity": "CRITICAL", "title": "Unreadable source file",
-                "details": str(e), "suggested_fix": "Check file encoding (must be UTF-8).",
+                "details": str(e), "suggested_fix": "Check UTF-8 encoding.",
             })
             continue
         code_bundle[fname] = src
@@ -257,21 +229,18 @@ def scan_static_code_bugs():
         except SyntaxError as se:
             findings.append({
                 "file": fname, "severity": "CRITICAL", "title": f"Python SyntaxError on line {se.lineno}",
-                "details": f"{se.msg}: {se.text}",
-                "suggested_fix": f"Fix syntax error around line {se.lineno} in {fname}.",
+                "details": f"{se.msg}: {se.text}", "suggested_fix": f"Fix syntax error on line {se.lineno} in {fname}.",
             })
         if "SUPABASE_KEY" in src and "sb_publishable_" in src:
             findings.append({
                 "file": fname, "severity": "HIGH", "title": "Hardcoded Supabase key in Python file",
-                "details": "API key should only be read via os.environ, never hardcoded.",
-                "suggested_fix": "Move key to GitHub Secrets and read via os.environ.get().",
+                "details": "API key must be read from os.environ.", "suggested_fix": "Move key to GitHub Secrets.",
             })
     for leak_file in ("index.html", "core.js", "core-cloud.js", "app.js"):
         if os.path.exists(leak_file):
             findings.append({
-                "file": leak_file, "severity": "HIGH", "title": "Dashboard file detected in public repo",
-                "details": f"{leak_file} contains frontend Supabase credentials and should only live locally.",
-                "suggested_fix": f"Delete {leak_file} from Public GitHub repo; keep it only locally.",
+                "file": leak_file, "severity": "HIGH", "title": "Dashboard file in public repo",
+                "details": f"{leak_file} should live locally only.", "suggested_fix": f"Delete {leak_file} from GitHub repo.",
             })
     return findings, code_bundle
 
@@ -287,30 +256,22 @@ def parse_iso_utc(val):
 
 
 def audit_and_autoheal_trading_db():
-    trading_bugs = []
-    auto_fixes = []
+    trading_bugs, auto_fixes = [], []
     now_utc = datetime.now(timezone.utc)
 
-    bots_res = supabase.table("bots").select("*").execute()
-    bots = bots_res.data if bots_res and bots_res.data else []
-
+    bots = (supabase.table("bots").select("*").execute().data) or []
     cutoff_7d = (now_utc - timedelta(days=7)).isoformat()
-    trades_res = supabase.table("trades").select("*").gte("created_at", cutoff_7d).order("created_at", desc=False).execute()
-    raw_trades = trades_res.data if trades_res and trades_res.data else []
+    raw_trades = (supabase.table("trades").select("*").gte("created_at", cutoff_7d).order("created_at", desc=False).execute().data) or []
 
-    alive_pair_owners = {}
-    active_bot_pairs = []
+    alive_pair_owners, active_bot_pairs = {}, []
     for b in bots:
         bid = b.get("id")
         bname = str(b.get("name") or f"Bot#{bid}")
         pair = str(b.get("pair") or "").upper()
         status = str(b.get("status") or "SCANNING").upper()
-        in_trade = bool(b.get("in_trade"))
-        tp1_hit = bool(b.get("tp1_hit"))
-        entry_px = float(b.get("entry_price") or 0)
-        sl_px = float(b.get("sl_price") or 0)
-        rem_pct = float(b.get("remaining_pct") or 100)
-        bal = float(b.get("balance") or 0)
+        in_trade, tp1_hit = bool(b.get("in_trade")), bool(b.get("tp1_hit"))
+        entry_px, sl_px = float(b.get("entry_price") or 0), float(b.get("sl_price") or 0)
+        rem_pct, bal = float(b.get("remaining_pct") or 100), float(b.get("balance") or 0)
 
         if status not in ("DEAD", "PAUSED") and pair:
             active_bot_pairs.append(pair)
@@ -320,10 +281,9 @@ def audit_and_autoheal_trading_db():
                 supabase.table("bots").update({
                     "in_trade": False, "status": "SCANNING", "entry_price": 0,
                     "sl_price": 0, "tp1_price": 0, "tp2_price": 0,
-                    "tp1_hit": False, "tp2_hit": False, "remaining_pct": 100,
-                    "entry_time": None,
+                    "tp1_hit": False, "tp2_hit": False, "remaining_pct": 100, "entry_time": None,
                 }).eq("id", bid).execute()
-                auto_fixes.append(f"Auto-healed corrupt IN_TRADE state on {bname} ({pair}) -> reset to SCANNING.")
+                auto_fixes.append(f"Auto-healed corrupt IN_TRADE state on {bname} ({pair}) -> SCANNING.")
             except Exception as e:
                 trading_bugs.append({
                     "bot_or_pair": f"{bname} ({pair})", "severity": "HIGH",
@@ -341,7 +301,7 @@ def audit_and_autoheal_trading_db():
         if in_trade and entry_px > 0 and sl_px <= 0:
             trading_bugs.append({
                 "bot_or_pair": f"{bname} ({pair})", "severity": "CRITICAL",
-                "issue": "Open position has NO stop-loss price (sl_price=0) in DB!", "action_taken": "Alerted for immediate check.",
+                "issue": "Open position has NO stop-loss price (sl_price=0) in DB!", "action_taken": "Alerted.",
             })
 
         entry_dt = parse_iso_utc(b.get("entry_time"))
@@ -370,9 +330,7 @@ def audit_and_autoheal_trading_db():
                 "issue": f"Negative balance detected: INR {bal:.2f}.", "action_taken": "Check PnL clamp.",
             })
 
-    buckets = {}
-    closed_trades = []
-    hourly_ist = {}
+    buckets, closed_trades, hourly_ist = {}, [], {}
     for t in raw_trades:
         bname = str(t.get("bot_name") or "Bot")
         pair = str(t.get("pair") or "").upper()
@@ -391,7 +349,7 @@ def audit_and_autoheal_trading_db():
         key = f"{bname}|{pair}|{direction}|{entry:.6f}"
         cur = buckets.get(key) or {
             "bot": bname, "pair": pair, "direction": direction,
-            "pnl": 0.0, "fees": 0.0, "tp1": False, "tp2": False, "trigger": status_txt
+            "pnl": 0.0, "fees": 0.0, "tp1": False, "tp2": False, "trigger": status_txt,
         }
         cur["pnl"] = round(cur["pnl"] + pnl, 2)
         cur["fees"] = round(cur["fees"] + fees, 2)
@@ -413,9 +371,7 @@ def audit_and_autoheal_trading_db():
     pf = round(gw / gl, 2) if gl > 0 else (3.0 if gw > 0 else 0.0)
     wr = round((len(wins) / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
     zombies = sum(1 for x in closed_trades if "zombie" in x["trigger"].lower())
-
-    last_6 = closed_trades[-6:]
-    last_6_losses = sum(1 for x in last_6 if x["pnl"] < 0)
+    last_6_losses = sum(1 for x in closed_trades[-6:] if x["pnl"] < 0)
 
     side_stats = {"LONG": {"w": 0, "l": 0, "pnl": 0.0}, "SHORT": {"w": 0, "l": 0, "pnl": 0.0}}
     by_pair = {}
@@ -426,7 +382,6 @@ def audit_and_autoheal_trading_db():
             s["w"] += 1
         elif x["pnl"] < 0:
             s["l"] += 1
-
         p = by_pair.setdefault(x["pair"], {"trades": 0, "wins": 0, "pnl": 0.0})
         p["trades"] += 1
         if x["pnl"] > 0:
@@ -435,28 +390,19 @@ def audit_and_autoheal_trading_db():
 
     worst_pairs = sorted(by_pair.items(), key=lambda kv: kv[1]["pnl"])[:6]
     best_pairs = sorted(by_pair.items(), key=lambda kv: kv[1]["pnl"], reverse=True)[:5]
-
     auto_avoid_bleeders = [
         p for p, st in by_pair.items()
         if st["trades"] >= 2 and (st["wins"] / st["trades"]) <= 0.34 and st["pnl"] <= -10.0 and p not in ("BTCUSD", "ETHUSD")
     ][:4]
 
     summary = {
-        "active_bots": len(active_bot_pairs),
-        "active_bot_pairs": active_bot_pairs,
+        "active_bots": len(active_bot_pairs), "active_bot_pairs": active_bot_pairs,
         "in_trade_bots": len([b for b in bots if b.get("in_trade")]),
-        "closed_7d": len(closed_trades),
-        "partial_open_7d": len(buckets),
-        "wins_7d": len(wins),
-        "losses_7d": len(losses),
-        "win_rate_7d": wr,
-        "profit_factor_7d": pf,
-        "net_pnl_7d_inr": round(gw - gl, 2),
-        "zombies_7d": zombies,
-        "last_6_losses": last_6_losses,
-        "side_stats_7d": side_stats,
-        "best_pairs": best_pairs,
-        "worst_pairs": worst_pairs,
+        "closed_7d": len(closed_trades), "partial_open_7d": len(buckets),
+        "wins_7d": len(wins), "losses_7d": len(losses), "win_rate_7d": wr,
+        "profit_factor_7d": pf, "net_pnl_7d_inr": round(gw - gl, 2),
+        "zombies_7d": zombies, "last_6_losses": last_6_losses,
+        "side_stats_7d": side_stats, "best_pairs": best_pairs, "worst_pairs": worst_pairs,
         "auto_avoid_bleeders": auto_avoid_bleeders,
         "recent_losses": [x for x in closed_trades if x["pnl"] < 0][-8:],
         "hourly_ist_activity": hourly_ist,
@@ -465,17 +411,7 @@ def audit_and_autoheal_trading_db():
 
 
 def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NORMAL"):
-    default = {
-        "direction_bias": "NEUTRAL",
-        "focus_pairs": [],
-        "avoid_pairs": [],
-        "risk_scale": 1.0,
-        "max_open_at_risk": 6,
-        "min_entry_score": 7.3,
-        "strategy_note": "Standard balanced Quant v9.5 execution.",
-    }
     pd = raw_pd if isinstance(raw_pd, dict) else {}
-
     bias = str(pd.get("direction_bias") or "NEUTRAL").upper().strip()
     if bias not in VALID_BIASES:
         bias = "NEUTRAL"
@@ -507,29 +443,21 @@ def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NOR
         max_open = min(6, max(3, int(pd.get("max_open_at_risk") or 6)))
         min_score = round(max(7.3, min(8.0, float(pd.get("min_entry_score") or 7.4))), 1)
 
-    note = str(pd.get("strategy_note") or default["strategy_note"]).strip()[:280]
+    note = str(pd.get("strategy_note") or "Standard balanced Quant v9.5 execution.").strip()[:280]
     return {
-        "direction_bias": bias,
-        "focus_pairs": focus,
-        "avoid_pairs": avoid,
-        "risk_scale": r_scale,
-        "max_open_at_risk": max_open,
-        "min_entry_score": min_score,
-        "strategy_note": note,
+        "direction_bias": bias, "focus_pairs": focus, "avoid_pairs": avoid,
+        "risk_scale": r_scale, "max_open_at_risk": max_open,
+        "min_entry_score": min_score, "strategy_note": note,
     }
 
 
 def apply_hypothalamus_safety_override(macro_mode, market_data, trade_summary):
-    """
-    Selective Hypothalamus Safeguard (NO blanket PAUSE_ALL!):
-    Blocks ONLY the bleeding side or raises quality to SNIPER_ONLY so profitable trades stay wide open!
-    """
     fng_val = (market_data.get("fear_greed") or {}).get("value")
     btc_24h = market_data.get("btc_24h_pct")
     last_6_losses = int(trade_summary.get("last_6_losses") or 0)
     pf_7d = float(trade_summary.get("profit_factor_7d") or 1.0)
     closed_7d = int(trade_summary.get("closed_7d") or 0)
-        side_stats = trade_summary.get("side_stats_7d") or {}
+    side_stats = trade_summary.get("side_stats_7d") or {}
     long_pnl = float((side_stats.get("LONG") or {}).get("pnl") or 0)
     short_pnl = float((side_stats.get("SHORT") or {}).get("pnl") or 0)
 
@@ -556,17 +484,14 @@ def build_ai_prompt(market_data, static_bugs, trading_bugs, auto_fixes, trade_su
         parts = []
         for fname, src in code_bundle.items():
             snippet = src[:35000]
-            trunc_note = " [TRUNCATED]" if len(src) > 35000 else " [COMPLETE FILE]"
-            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines){trunc_note} ===\n{snippet}")
+            note = " [TRUNCATED]" if len(src) > 35000 else " [COMPLETE FILE]"
+            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines){note} ===\n{snippet}")
         code_section = "\n\n".join(parts)
     else:
-        code_section = "(3-Hourly Hypothalamus Gatekeeper mode — full code bug audit runs daily at 06:00 AM IST.)"
+        code_section = "(3-Hourly Hypothalamus Gatekeeper mode — full code audit runs daily at 06:00 AM IST.)"
 
-    return f"""You are the "HYPOTHALAMUS" Master Trade-Permission & Opportunity Brain for the Delta Exchange India Quant v9.5 Pro Bot.
-Like the human hypothalamus selectively releasing or inhibiting signals, YOUR #1 JOB is:
-(1) BLOCK bad directions/trap coins strictly so capital does NOT bleed.
-(2) NEVER freeze the whole fleet when profitable opportunities exist — keep the winning side & strongest coins wide open!
-(3) Highlight top 4-5 cleanest trending/high-volume coins in `focus_pairs` so idle bots auto-rotate into them immediately!
+    return f"""You are the "HYPOTHALAMUS" Master Trade-Permission & Opportunity Brain for Delta Exchange India Quant v9.5 Pro.
+Block bad directions/trap coins strictly, NEVER freeze the whole fleet when profitable setups exist, and pick top 4-5 cleanest coins in `focus_pairs` for auto-rotation.
 
 LIVE DELTA INDIA TOP-20 PERPETUALS, FUNDING & NEWS:
 {json.dumps(market_data, ensure_ascii=False)}
@@ -574,36 +499,29 @@ LIVE DELTA INDIA TOP-20 PERPETUALS, FUNDING & NEWS:
 7-DAY TRUE CONSOLIDATED TRADING STATS:
 {json.dumps(trade_summary, ensure_ascii=False)}
 
-STATIC CODE SCAN FINDINGS:
-{json.dumps(static_bugs, ensure_ascii=False)}
-
-RUNTIME / DB TRADING BUGS DETECTED:
-{json.dumps(trading_bugs, ensure_ascii=False)}
-
-SAFE AUTO-FIXES ALREADY APPLIED:
-{json.dumps(auto_fixes, ensure_ascii=False)}
+STATIC CODE SCAN FINDINGS: {json.dumps(static_bugs, ensure_ascii=False)}
+RUNTIME / DB BUGS: {json.dumps(trading_bugs, ensure_ascii=False)}
+AUTO-FIXES APPLIED: {json.dumps(auto_fixes, ensure_ascii=False)}
 
 BOT PYTHON CODEBASE:
 {code_section}
 
-SELECTIVE HYPOTHALAMUS MODES (`macro_mode` — NO blanket PAUSE_ALL):
+MODES (`macro_mode` — NO PAUSE_ALL):
 - "NORMAL": Clean market -> both sides allowed (`min_entry_score`: 7.3-7.5, `max_open_at_risk`: 5-6).
-- "SNIPER_ONLY": Choppy / Extreme Fear / recent loss streak -> both sides open ONLY for A+ high-conviction setups (`min_entry_score`: 7.9-8.1, `max_open_at_risk`: 3, `risk_scale`: 0.70).
-- "PAUSE_LONG": Bearish dump / LONGs bleeding -> blocks ALL new LONGs, keeps clean SHORTs wide open!
-- "PAUSE_SHORT": Bullish squeeze / SHORTs bleeding -> blocks ALL new SHORTs, keeps clean LONGs wide open!
-- "CAUTION_HALF_RISK": High event risk -> half risk + sniper quality.
+- "SNIPER_ONLY": Choppy / Extreme Fear / loss streak -> A+ setups only (`min_entry_score`: 7.9-8.1, `max_open_at_risk`: 3, `risk_scale`: 0.70).
+- "PAUSE_LONG": Bearish dump / LONGs bleeding -> blocks new LONGs, allows SHORTs.
+- "PAUSE_SHORT": Bullish squeeze / SHORTs bleeding -> blocks new SHORTs, allows LONGs.
+- "CAUTION_HALF_RISK": High event risk -> reduced risk + sniper quality.
 
-CODE BUG RULES:
-- Every file already passed Python `ast.parse()` with 0 syntax errors.
-- Report REAL logic/runtime bugs only; if clean, return `"code_bugs": []`.
+CODE BUG RULES: Every file passed Python ast.parse() with 0 syntax errors. Report REAL logic/runtime bugs only; if clean return `"code_bugs": []`.
 
 Return ONLY valid JSON matching this EXACT schema:
 {{
   "macro_mode": "SNIPER_ONLY",
   "market_sentiment": "FEAR",
   "health_score": 82,
-  "headline_summary": "2-3 line Hinglish summary of live market conditions & why this selective permission mode was chosen.",
-  "loss_diagnosis": "Clear Hinglish analysis of recent losses and which coins/directions Hypothalamus is blocking.",
+  "headline_summary": "2-3 line Hinglish market summary & why this mode was chosen.",
+  "loss_diagnosis": "Clear Hinglish analysis of recent losses and what Hypothalamus is blocking.",
   "profit_directives": {{
     "direction_bias": "NEUTRAL",
     "focus_pairs": ["BTCUSD", "SOLUSD", "AAVEUSD", "STRKUSD"],
@@ -611,7 +529,7 @@ Return ONLY valid JSON matching this EXACT schema:
     "risk_scale": 0.75,
     "max_open_at_risk": 3,
     "min_entry_score": 7.9,
-    "strategy_note": "Hinglish Hypothalamus decision (kya allowed hai, kaunse coins par rotate karna hai, kya blocked hai)."
+    "strategy_note": "Hinglish Hypothalamus decision."
   }},
   "code_bugs": [],
   "profit_tips": ["Actionable Hinglish tip 1", "Actionable Hinglish tip 2"]
