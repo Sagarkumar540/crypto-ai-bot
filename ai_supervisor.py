@@ -529,4 +529,180 @@ def apply_hypothalamus_safety_override(macro_mode, market_data, trade_summary):
     last_6_losses = int(trade_summary.get("last_6_losses") or 0)
     pf_7d = float(trade_summary.get("profit_factor_7d") or 1.0)
     closed_7d = int(trade_summary.get("closed_7d") or 0)
-    side_stats = trade_summary.get("side_stats_7d")
+        side_stats = trade_summary.get("side_stats_7d") or {}
+    long_pnl = float((side_stats.get("LONG") or {}).get("pnl") or 0)
+    short_pnl = float((side_stats.get("SHORT") or {}).get("pnl") or 0)
+
+    if btc_24h is not None and btc_24h <= -5.0:
+        return "PAUSE_LONG"
+    if btc_24h is not None and btc_24h >= 6.0:
+        return "PAUSE_SHORT"
+
+    if fng_val is not None and fng_val <= 22:
+        if macro_mode == "NORMAL":
+            if long_pnl <= -30.0 and short_pnl > long_pnl + 20.0:
+                return "PAUSE_LONG"
+            return "SNIPER_ONLY"
+
+    if last_6_losses >= 4 or (closed_7d >= 10 and pf_7d < 0.85):
+        if macro_mode == "NORMAL":
+            return "SNIPER_ONLY"
+
+    return macro_mode
+
+
+def build_ai_prompt(market_data, static_bugs, trading_bugs, auto_fixes, trade_summary, code_bundle, deep_code_audit):
+    if deep_code_audit and code_bundle:
+        parts = []
+        for fname, src in code_bundle.items():
+            snippet = src[:35000]
+            trunc_note = " [TRUNCATED]" if len(src) > 35000 else " [COMPLETE FILE]"
+            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines){trunc_note} ===\n{snippet}")
+        code_section = "\n\n".join(parts)
+    else:
+        code_section = "(3-Hourly Hypothalamus Gatekeeper mode — full code bug audit runs daily at 06:00 AM IST.)"
+
+    return f"""You are the "HYPOTHALAMUS" Master Trade-Permission & Opportunity Brain for the Delta Exchange India Quant v9.5 Pro Bot.
+Like the human hypothalamus selectively releasing or inhibiting signals, YOUR #1 JOB is:
+(1) BLOCK bad directions/trap coins strictly so capital does NOT bleed.
+(2) NEVER freeze the whole fleet when profitable opportunities exist — keep the winning side & strongest coins wide open!
+(3) Highlight top 4-5 cleanest trending/high-volume coins in `focus_pairs` so idle bots auto-rotate into them immediately!
+
+LIVE DELTA INDIA TOP-20 PERPETUALS, FUNDING & NEWS:
+{json.dumps(market_data, ensure_ascii=False)}
+
+7-DAY TRUE CONSOLIDATED TRADING STATS:
+{json.dumps(trade_summary, ensure_ascii=False)}
+
+STATIC CODE SCAN FINDINGS:
+{json.dumps(static_bugs, ensure_ascii=False)}
+
+RUNTIME / DB TRADING BUGS DETECTED:
+{json.dumps(trading_bugs, ensure_ascii=False)}
+
+SAFE AUTO-FIXES ALREADY APPLIED:
+{json.dumps(auto_fixes, ensure_ascii=False)}
+
+BOT PYTHON CODEBASE:
+{code_section}
+
+SELECTIVE HYPOTHALAMUS MODES (`macro_mode` — NO blanket PAUSE_ALL):
+- "NORMAL": Clean market -> both sides allowed (`min_entry_score`: 7.3-7.5, `max_open_at_risk`: 5-6).
+- "SNIPER_ONLY": Choppy / Extreme Fear / recent loss streak -> both sides open ONLY for A+ high-conviction setups (`min_entry_score`: 7.9-8.1, `max_open_at_risk`: 3, `risk_scale`: 0.70).
+- "PAUSE_LONG": Bearish dump / LONGs bleeding -> blocks ALL new LONGs, keeps clean SHORTs wide open!
+- "PAUSE_SHORT": Bullish squeeze / SHORTs bleeding -> blocks ALL new SHORTs, keeps clean LONGs wide open!
+- "CAUTION_HALF_RISK": High event risk -> half risk + sniper quality.
+
+CODE BUG RULES:
+- Every file already passed Python `ast.parse()` with 0 syntax errors.
+- Report REAL logic/runtime bugs only; if clean, return `"code_bugs": []`.
+
+Return ONLY valid JSON matching this EXACT schema:
+{{
+  "macro_mode": "SNIPER_ONLY",
+  "market_sentiment": "FEAR",
+  "health_score": 82,
+  "headline_summary": "2-3 line Hinglish summary of live market conditions & why this selective permission mode was chosen.",
+  "loss_diagnosis": "Clear Hinglish analysis of recent losses and which coins/directions Hypothalamus is blocking.",
+  "profit_directives": {{
+    "direction_bias": "NEUTRAL",
+    "focus_pairs": ["BTCUSD", "SOLUSD", "AAVEUSD", "STRKUSD"],
+    "avoid_pairs": ["ZECUSD", "RIVERUSD"],
+    "risk_scale": 0.75,
+    "max_open_at_risk": 3,
+    "min_entry_score": 7.9,
+    "strategy_note": "Hinglish Hypothalamus decision (kya allowed hai, kaunse coins par rotate karna hai, kya blocked hai)."
+  }},
+  "code_bugs": [],
+  "profit_tips": ["Actionable Hinglish tip 1", "Actionable Hinglish tip 2"]
+}}"""
+
+
+def run_supervisor():
+    now_utc = datetime.now(timezone.utc)
+    force_deep = os.environ.get("DEEP_AUDIT", "false").lower() == "true"
+    deep_code_audit = force_deep or (now_utc.hour in (0, 1))
+    mode_label = "DAILY_DEEP_AUDIT" if deep_code_audit else "3H_HYPOTHALAMUS_GATE"
+    print(f"[AI HYPOTHALAMUS v9.5] Starting {mode_label} at {now_utc.isoformat()}")
+
+    keys = load_gemini_keys()
+    print(f"[AI HYPOTHALAMUS v9.5] Loaded {len(keys)} Gemini API key(s).")
+
+    market_data = fetch_market_alpha_and_news()
+    static_bugs, code_bundle = scan_static_code_bugs()
+    trading_bugs, auto_fixes, trade_summary = audit_and_autoheal_trading_db()
+
+    prompt = build_ai_prompt(
+        market_data, static_bugs, trading_bugs, auto_fixes,
+        trade_summary, code_bundle, deep_code_audit
+    )
+    ai_json, model_used = call_gemini_json(prompt, keys)
+
+    if ai_json and isinstance(ai_json, dict):
+        macro_mode = str(ai_json.get("macro_mode") or "NORMAL").upper().strip()
+        if macro_mode not in VALID_MACRO_MODES:
+            macro_mode = "SNIPER_ONLY"
+        macro_mode = apply_hypothalamus_safety_override(macro_mode, market_data, trade_summary)
+        sentiment = str(ai_json.get("market_sentiment") or "NEUTRAL").upper().strip()
+        health_score = max(0, min(100, int(ai_json.get("health_score") or 80)))
+        headline_summary = str(ai_json.get("headline_summary") or "Market data analyzed.")
+        loss_diagnosis = str(ai_json.get("loss_diagnosis") or "No major loss anomaly.")
+        profit_directives = sanitize_profit_directives(
+            ai_json.get("profit_directives"),
+            auto_avoid_bleeders=trade_summary.get("auto_avoid_bleeders"),
+            macro_mode=macro_mode,
+        )
+        ai_code_bugs = ai_json.get("code_bugs") if isinstance(ai_json.get("code_bugs"), list) else []
+        profit_tips = ai_json.get("profit_tips") if isinstance(ai_json.get("profit_tips"), list) else []
+    else:
+        print(f"[AI HYPOTHALAMUS v9.5] Gemini unavailable ({model_used}) — deterministic Hypothalamus active.")
+        macro_mode = apply_hypothalamus_safety_override("NORMAL", market_data, trade_summary)
+        sentiment = "FEAR" if ((market_data.get("fear_greed") or {}).get("value", 50) < 30) else "NEUTRAL"
+        health_score = max(50, 95 - (len(static_bugs) * 15) - (len(trading_bugs) * 10))
+        headline_summary = f"Deterministic Hypothalamus ({macro_mode}). F&G: {market_data.get('fear_greed')}. BTC 24h: {market_data.get('btc_24h_pct')}%."
+        loss_diagnosis = f"7D Stats: {trade_summary['wins_7d']}W/{trade_summary['losses_7d']}L (WR {trade_summary['win_rate_7d']}%, PF {trade_summary['profit_factor_7d']}, Net INR {trade_summary['net_pnl_7d_inr']})."
+        profit_directives = sanitize_profit_directives(
+            None, auto_avoid_bleeders=trade_summary.get("auto_avoid_bleeders"), macro_mode=macro_mode
+        )
+        ai_code_bugs = []
+        profit_tips = ["Hypothalamus active: chronic bleeders auto-blocked and idle bots hunt Focus/Top-25 A+ setups."]
+
+    all_code_bugs = list(static_bugs)
+    seen_titles = {(str(b.get("file")), str(b.get("title"))) for b in all_code_bugs}
+    for bug in ai_code_bugs:
+        if not isinstance(bug, dict):
+            continue
+        sig = (str(bug.get("file")), str(bug.get("title")))
+        if sig not in seen_titles:
+            all_code_bugs.append(bug)
+            seen_titles.add(sig)
+
+    trade_summary["profit_directives"] = profit_directives
+    valid_until = (now_utc + timedelta(hours=6)).isoformat()
+
+    report_row = {
+        "audit_type": mode_label, "model_used": model_used, "macro_mode": macro_mode,
+        "market_sentiment": sentiment, "health_score": health_score,
+        "fear_greed_value": (market_data.get("fear_greed") or {}).get("value"),
+        "fear_greed_label": (market_data.get("fear_greed") or {}).get("label"),
+        "headline_summary": headline_summary, "loss_diagnosis": loss_diagnosis,
+        "code_bugs": all_code_bugs, "trading_bugs": trading_bugs,
+        "auto_fixes": auto_fixes, "profit_tips": profit_tips,
+        "metrics_snapshot": trade_summary, "valid_until": valid_until,
+    }
+
+    try:
+        supabase.table("ai_supervisor_reports").insert(report_row).execute()
+        print(
+            f"[AI HYPOTHALAMUS v9.5] Saved! Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
+            f"MinScore={profit_directives['min_entry_score']} | MaxOpen={profit_directives['max_open_at_risk']} | "
+            f"Scale={profit_directives['risk_scale']}x | Focus={profit_directives['focus_pairs']} | "
+            f"Avoid={profit_directives['avoid_pairs']} | Bugs={len(all_code_bugs)}+{len(trading_bugs)}"
+        )
+    except Exception as db_err:
+        print(f"[AI HYPOTHALAMUS DB ERROR] Could not save to ai_supervisor_reports: {db_err}")
+        raise
+
+
+if __name__ == "__main__":
+    run_supervisor()
