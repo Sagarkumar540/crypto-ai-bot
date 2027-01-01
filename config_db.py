@@ -8,7 +8,9 @@ from supabase import create_client, Client
 
 # ==============================================================================
 # 1. CLOUD & DELTA EXCHANGE INDIA LIFETIME CONFIGURATION (v9.5 HYPOTHALAMUS PRO)
-# - Preserves 100% of v9.4 Real-Parity features + adds Hypothalamus Gatekeeper limits
+# - Preserves 100% of v9.4 Real-Parity features (0.05s WS, 18% GST, 0.05% Slip, 8h Funding)
+# - ZERO artificial daily trade caps (AI takes every A+ profitable setup!)
+# - Strict entry quality & max SL cap (<=2.05%) + Opportunity-Hunting Auto-Rotation
 # ==============================================================================
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
@@ -45,7 +47,7 @@ GST_RATE = 0.18                     # 18% GST on Exchange Fees
 SLIPPAGE_BUFFER = 0.0005            # 0.05% Realistic Market Stop-Loss Slippage
 DEFAULT_FUNDING_RATE_8H = 0.0001    # 0.01% fallback per 8h settlement if ticker funding=0
 
-# Lifetime Protection, Autonomous Liquidity Rotation & Self-Scaling Constants
+# Lifetime Protection, Opportunity-Hunting Rotation & Self-Scaling Constants
 MAX_FLEET_BOTS = 15
 LIQUIDITY_SCAN_POOL = 25
 CORE_ANCHOR_PAIRS = {"BTCUSD", "ETHUSD"}
@@ -55,21 +57,19 @@ STABLECOIN_BASES = {
     "GOLD", "SPX", "TSLA", "AAPL", "COINB", "MSTRB", "METAB", "AMZNB", "GOOGLB", "MSFTB"
 }
 ROTATION_DROP_RANK = 18
-ROTATION_MIN_STAY_HOURS = 12
+ROTATION_MIN_STAY_HOURS = 4         # Fast rotation away from dead/choppy coins (was 12h)
+OPPORTUNITY_SCAN_MAX_UNUSED = 6     # Scan up to 6 unused Top-25/Focus coins each window for live A+ setups
 QUARANTINE_HOURS = 72
 AUTO_SWAP_CONSEC_SLS = 2            # 2 consecutive SLs on non-core altcoin -> quarantine & rotate
 REGIME_DECAY_HOURS = 72
-MAX_TOTAL_MARGIN_USAGE = 0.70
+MAX_TOTAL_MARGIN_USAGE = 0.72
 
-# Hypothalamus Master Gatekeeper & Anti-Overtrading Limits (v9.5)
-MAX_DAILY_TRADES_FLEET = 14         # Stops 39-trade holiday spam while still allowing active daily trades
-MAX_DAILY_TRADES_SNIPER = 8         # Cap during SNIPER_ONLY / CAUTION / Extreme Fear
-MAX_DAILY_TRADES_PER_BOT = 2        # Max 2 trades/day per bot (no revenge trading on same coin)
-MAX_AT_RISK_TOTAL_NORMAL = 5        # Max simultaneous unbooked (pre-TP1) trades fleet-wide
-MAX_AT_RISK_TOTAL_SNIPER = 3        # Max simultaneous unbooked trades in SNIPER_ONLY / defensive mode
+# Hypothalamus Quality Gate & Anti-2.8% SL Trap (NO daily trade count limits!)
+MAX_AT_RISK_TOTAL_NORMAL = 6        # Max simultaneous unbooked (pre-TP1) trades fleet-wide
+MAX_AT_RISK_TOTAL_SNIPER = 3        # Max simultaneous unbooked trades during SNIPER_ONLY / chop
 MAX_ALLOWED_SL_PCT = 0.0205         # Reject stretched/wild entries needing >2.05% SL (kills -2.8% SL trap!)
 TP1_R_MULT = 1.25                   # Faster TP1 -> Breakeven lock (Net R:R still ~1:1.92)
-TP2_R_MULT = 2.15
+TP2_R_MULT = 2.15                   # TP2 locks SL directly at TP1 price!
 
 # Smart Risk-Scaled Crowd Control
 CROWD_FULL_RISK_SLOTS = 2
@@ -78,21 +78,21 @@ CROWD_REDUCED_RISK_MULT = 0.55
 
 # Fleet Shock & Rolling Loss-Streak Reflex Protection
 SHOCK_SL_COUNT = 3
-SHOCK_WINDOW_MIN = 60               # Widened from 25m to 60m to catch correlated 1-hour SL cascades
-SHOCK_PAUSE_MIN = 90                # 90m direction cooldown after 3 SLs in 60m
+SHOCK_WINDOW_MIN = 60               # Catch correlated 1-hour SL cascades on one side
+SHOCK_PAUSE_MIN = 90                # 90m cooldown on the losing direction ONLY (winning side stays open!)
 ROLLING_STREAK_WINDOW = 6           # Check last 6 closed trades
-ROLLING_STREAK_MAX_LOSSES = 4       # If >=4 of last 6 trades are SLs -> auto DEFENSIVE_SNIPER
+ROLLING_STREAK_MAX_LOSSES = 4       # If >=4 of last 6 are SLs -> auto SNIPER_ONLY quality mode
 
 # Daily Equity Protection
-SL_COOLDOWN_MINUTES = 60
-CONSECUTIVE_SL_PAUSE_HOURS = 4
-BOT_DAILY_CIRCUIT_LOSS_PCT = 3.5
-BOT_CIRCUIT_PAUSE_HOURS = 8
-FLEET_SOFT_BRAKE_LOSS_PCT = 0.8
-INTRADAY_DD_BRAKE_PCT = 1.0
-FLEET_DAILY_CIRCUIT_LOSS_PCT = 2.0
+SL_COOLDOWN_MINUTES = 45
+CONSECUTIVE_SL_PAUSE_HOURS = 3
+BOT_DAILY_CIRCUIT_LOSS_PCT = 4.0
+BOT_CIRCUIT_PAUSE_HOURS = 6
+FLEET_SOFT_BRAKE_LOSS_PCT = 1.0
+INTRADAY_DD_BRAKE_PCT = 1.2
+FLEET_DAILY_CIRCUIT_LOSS_PCT = 2.5
 FLEET_CIRCUIT_PAUSE_HOURS = 6
-FLEET_HARD_STOP_LOSS_PCT = 3.2
+FLEET_HARD_STOP_LOSS_PCT = 4.0
 DAILY_PROFIT_LOCK_TRIGGER_PCT = 1.8
 DAILY_PROFIT_LOCK_GIVEBACK = 0.35
 
@@ -131,9 +131,9 @@ def get_capital_tier(balance, fleet_full=False):
     elif balance >= 25000:
         tier = {"name": "PRO", "base_risk_pct": 1.00, "max_leverage": 2, "max_spread_pct": 0.10, "vault_share": 0.35, "pool_depth": 10, "split_chunks": 2}
     elif balance >= 2500:
-        tier = {"name": "GROWTH", "base_risk_pct": 1.15, "max_leverage": 3, "max_spread_pct": 0.12, "vault_share": 0.30, "pool_depth": 15, "split_chunks": 1}
+        tier = {"name": "GROWTH", "base_risk_pct": 1.20, "max_leverage": 3, "max_spread_pct": 0.12, "vault_share": 0.30, "pool_depth": 15, "split_chunks": 1}
     else:
-        tier = {"name": "MICRO", "base_risk_pct": 1.25, "max_leverage": 3, "max_spread_pct": 0.15, "vault_share": 0.25, "pool_depth": 15, "split_chunks": 1}
+        tier = {"name": "MICRO", "base_risk_pct": 1.30, "max_leverage": 3, "max_spread_pct": 0.15, "vault_share": 0.25, "pool_depth": 15, "split_chunks": 1}
     if fleet_full:
         tier["vault_share"] = min(0.50, round(tier["vault_share"] + 0.10, 2))
     return tier
