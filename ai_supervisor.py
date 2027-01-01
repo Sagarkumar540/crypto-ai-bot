@@ -9,12 +9,12 @@ import requests
 from supabase import create_client, Client
 
 # ==============================================================================
-# DELTA INDIA QUANT v9.5 PRO — "HYPOTHALAMUS" MASTER TRADE GATEKEEPER & BUG HUNTER
+# DELTA INDIA QUANT v9.5 PRO — "HYPOTHALAMUS" MASTER GATEKEEPER & BUG HUNTER
 # - Preserves 100% of v9.3.3 features (AQ./AIza keys, full-file audit, auto-heal)
-# - Acts as the Master Hypothalamus: strictly decides WHEN to trade & WHEN NOT to trade
-#   Modes: NORMAL | SNIPER_ONLY | CAUTION_HALF_RISK | PAUSE_LONG | PAUSE_SHORT | PAUSE_ALL
-# - Auto-blocks chronic losing coins from 7D stats so bleeding stops automatically
-# - Outputs `max_open_at_risk`, `min_entry_score` directly to bot_engine.py
+# - Selective Hypothalamus Modes (NO blanket PAUSE_ALL that kills profitable trades!):
+#   NORMAL | SNIPER_ONLY | CAUTION_HALF_RISK | PAUSE_LONG | PAUSE_SHORT
+# - Auto-blocks chronic bleeding coins & promotes strongest live momentum coins
+#   so idle bots automatically rotate into profitable coins!
 # ==============================================================================
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
@@ -56,7 +56,7 @@ NEWS_RSS_FEEDS = [
 ]
 
 VALID_MACRO_MODES = {
-    "NORMAL", "SNIPER_ONLY", "CAUTION_HALF_RISK", "PAUSE_LONG", "PAUSE_SHORT", "PAUSE_ALL"
+    "NORMAL", "SNIPER_ONLY", "CAUTION_HALF_RISK", "PAUSE_LONG", "PAUSE_SHORT"
 }
 VALID_BIASES = {"BULLISH", "BEARISH", "NEUTRAL"}
 
@@ -436,7 +436,6 @@ def audit_and_autoheal_trading_db():
     worst_pairs = sorted(by_pair.items(), key=lambda kv: kv[1]["pnl"])[:6]
     best_pairs = sorted(by_pair.items(), key=lambda kv: kv[1]["pnl"], reverse=True)[:5]
 
-    # Auto-identify chronic bleeder coins (>=2 trades, WR <= 34%, net PnL <= -10 INR)
     auto_avoid_bleeders = [
         p for p, st in by_pair.items()
         if st["trades"] >= 2 and (st["wins"] / st["trades"]) <= 0.34 and st["pnl"] <= -10.0 and p not in ("BTCUSD", "ETHUSD")
@@ -471,7 +470,7 @@ def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NOR
         "focus_pairs": [],
         "avoid_pairs": [],
         "risk_scale": 1.0,
-        "max_open_at_risk": 5,
+        "max_open_at_risk": 6,
         "min_entry_score": 7.3,
         "strategy_note": "Standard balanced Quant v9.5 execution.",
     }
@@ -486,9 +485,8 @@ def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NOR
         ps = str(p).upper().strip()
         if is_clean_crypto_pair(ps) and ps not in focus:
             focus.append(ps)
-    focus = focus[:4]
+    focus = focus[:5]
 
-    # Merge AI avoid_pairs with deterministic 7D chronic bleeders so losing coins stay blocked automatically!
     avoid = []
     for p in list(pd.get("avoid_pairs") or []) + list(auto_avoid_bleeders or []):
         ps = str(p).upper().strip()
@@ -497,22 +495,17 @@ def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NOR
     avoid = avoid[:6]
 
     try:
-        r_scale = round(max(0.50, min(1.15, float(pd.get("risk_scale") or 1.0))), 2)
+        r_scale = round(max(0.55, min(1.20, float(pd.get("risk_scale") or 1.0))), 2)
     except Exception:
         r_scale = 1.0
 
-    # Hypothalamus enforcement bounds based on macro_mode
-    if macro_mode == "PAUSE_ALL":
-        max_open = 0
-        min_score = 9.9
-        r_scale = 0.50
-    elif macro_mode in ("SNIPER_ONLY", "CAUTION_HALF_RISK"):
-        max_open = min(3, max(1, int(pd.get("max_open_at_risk") or 3)))
-        min_score = round(max(7.9, min(8.5, float(pd.get("min_entry_score") or 8.0))), 1)
-        r_scale = min(r_scale, 0.70)
+    if macro_mode in ("SNIPER_ONLY", "CAUTION_HALF_RISK"):
+        max_open = min(4, max(2, int(pd.get("max_open_at_risk") or 3)))
+        min_score = round(max(7.8, min(8.4, float(pd.get("min_entry_score") or 7.9))), 1)
+        r_scale = min(r_scale, 0.75)
     else:
-        max_open = min(5, max(2, int(pd.get("max_open_at_risk") or 5)))
-        min_score = round(max(7.3, min(8.2, float(pd.get("min_entry_score") or 7.4))), 1)
+        max_open = min(6, max(3, int(pd.get("max_open_at_risk") or 6)))
+        min_score = round(max(7.3, min(8.0, float(pd.get("min_entry_score") or 7.4))), 1)
 
     note = str(pd.get("strategy_note") or default["strategy_note"]).strip()[:280]
     return {
@@ -528,197 +521,12 @@ def sanitize_profit_directives(raw_pd, auto_avoid_bleeders=None, macro_mode="NOR
 
 def apply_hypothalamus_safety_override(macro_mode, market_data, trade_summary):
     """
-    Deterministic Hypothalamus Safeguard:
-    Automatically protects capital during Extreme Fear chop or loss streaks
-    WITHOUT permanently shutting down good daily sniper setups.
+    Selective Hypothalamus Safeguard (NO blanket PAUSE_ALL!):
+    Blocks ONLY the bleeding side or raises quality to SNIPER_ONLY so profitable trades stay wide open!
     """
     fng_val = (market_data.get("fear_greed") or {}).get("value")
     btc_24h = market_data.get("btc_24h_pct")
     last_6_losses = int(trade_summary.get("last_6_losses") or 0)
     pf_7d = float(trade_summary.get("profit_factor_7d") or 1.0)
     closed_7d = int(trade_summary.get("closed_7d") or 0)
-    side_stats = trade_summary.get("side_stats_7d") or {}
-    long_pnl = float((side_stats.get("LONG") or {}).get("pnl") or 0)
-    short_pnl = float((side_stats.get("SHORT") or {}).get("pnl") or 0)
-
-    # 1. Genuine Crash / Flash Dump -> PAUSE_ALL
-    if (btc_24h is not None and btc_24h <= -6.0) or (fng_val is not None and fng_val <= 10):
-        return "PAUSE_ALL"
-
-    # 2. Extreme Fear (<=22) + Heavy LONG bleeding -> PAUSE_LONG or SNIPER_ONLY
-    if fng_val is not None and fng_val <= 22:
-        if macro_mode == "NORMAL":
-            if long_pnl <= -35.0 and short_pnl > long_pnl + 25.0:
-                return "PAUSE_LONG"
-            return "SNIPER_ONLY"
-
-    # 3. Active Losing Streak (>=4 losses in last 6 trades) or Weak 7D PF (<0.85) -> SNIPER_ONLY
-    if last_6_losses >= 4 or (closed_7d >= 10 and pf_7d < 0.85):
-        if macro_mode == "NORMAL":
-            return "SNIPER_ONLY"
-
-    return macro_mode
-
-
-def build_ai_prompt(market_data, static_bugs, trading_bugs, auto_fixes, trade_summary, code_bundle, deep_code_audit):
-    if deep_code_audit and code_bundle:
-        parts = []
-        for fname, src in code_bundle.items():
-            snippet = src[:35000]
-            trunc_note = " [TRUNCATED]" if len(src) > 35000 else " [COMPLETE FILE]"
-            parts.append(f"=== FILE: {fname} ({len(src.splitlines())} lines){trunc_note} ===\n{snippet}")
-        code_section = "\n\n".join(parts)
-    else:
-        code_section = "(3-Hourly Hypothalamus Gatekeeper mode — full code bug audit runs daily at 06:00 AM IST.)"
-
-    return f"""You are the "HYPOTHALAMUS" Master Trade-Permission Brain, Chief Risk Officer & Bug Hunter for the Delta Exchange India Quant v9.5 Pro Bot.
-Like the human hypothalamus controlling which signals are allowed to fire and which must be blocked, YOUR #1 JOB is to decide:
-(1) SHOULD bots take new trades right now, or ONLY A+ Sniper setups, or PAUSE one/both sides to prevent losses?
-(2) WHICH coins should be boosted (`focus_pairs`) and WHICH bleeding/trap coins MUST be blocked (`avoid_pairs`)?
-(3) DO NOT over-pause in normal markets — allow clean daily sniper trades when edge is clear, and block bad choppy/bleeding conditions strictly!
-
-LIVE DELTA INDIA TOP-20 PERPETUALS, FUNDING & NEWS:
-{json.dumps(market_data, ensure_ascii=False)}
-
-7-DAY TRUE CONSOLIDATED TRADING STATS:
-{json.dumps(trade_summary, ensure_ascii=False)}
-
-STATIC CODE SCAN FINDINGS:
-{json.dumps(static_bugs, ensure_ascii=False)}
-
-RUNTIME / DB TRADING BUGS DETECTED:
-{json.dumps(trading_bugs, ensure_ascii=False)}
-
-SAFE AUTO-FIXES ALREADY APPLIED:
-{json.dumps(auto_fixes, ensure_ascii=False)}
-
-BOT PYTHON CODEBASE:
-{code_section}
-
-HYPOTHALAMUS PERMISSION MODES (`macro_mode`):
-- "NORMAL": Clean trending market, healthy PF >= 1.1 -> normal sniper entries (`min_entry_score`: 7.3-7.5, `max_open_at_risk`: 4-5).
-- "SNIPER_ONLY": Choppy / holiday low volume / Fear 15-25 / recent loss streak -> STILL allows daily A+ setups (`min_entry_score`: 8.0, `max_open_at_risk`: 2-3, `risk_scale`: 0.65).
-- "PAUSE_LONG": Bearish dump / LONGs bleeding badly -> blocks all new LONGs, allows clean SHORTs only.
-- "PAUSE_SHORT": Strong bull squeeze / SHORTs bleeding -> blocks all new SHORTs, allows clean LONGs only.
-- "PAUSE_ALL": Genuine black-swan crash, hack panic, or extreme whipsaw where BOTH sides are losing -> blocks ALL new entries for 3-6h until calm!
-
-CODE BUG RULES:
-- Every file has already passed Python `ast.parse()` with 0 syntax errors.
-- Report REAL logic/runtime bugs only; if clean, return `"code_bugs": []`.
-
-Return ONLY valid JSON matching this EXACT schema:
-{{
-  "macro_mode": "SNIPER_ONLY",
-  "market_sentiment": "FEAR",
-  "health_score": 82,
-  "headline_summary": "2-3 line Hinglish summary of live market conditions & why this permission mode was chosen.",
-  "loss_diagnosis": "Clear Hinglish analysis of why losses happened in the last 7 days and how Hypothalamus is blocking them now.",
-  "profit_directives": {{
-    "direction_bias": "NEUTRAL",
-    "focus_pairs": ["BTCUSD", "SOLUSD"],
-    "avoid_pairs": ["ZECUSD", "RIVERUSD"],
-    "risk_scale": 0.70,
-    "max_open_at_risk": 3,
-    "min_entry_score": 8.0,
-    "strategy_note": "Hinglish Hypothalamus permission decision (kya allowed hai, kya blocked hai)."
-  }},
-  "code_bugs": [],
-  "profit_tips": ["Actionable Hinglish tip 1", "Actionable Hinglish tip 2"]
-}}"""
-
-
-def run_supervisor():
-    now_utc = datetime.now(timezone.utc)
-    force_deep = os.environ.get("DEEP_AUDIT", "false").lower() == "true"
-    deep_code_audit = force_deep or (now_utc.hour in (0, 1))
-    mode_label = "DAILY_DEEP_AUDIT" if deep_code_audit else "3H_HYPOTHALAMUS_GATE"
-    print(f"[AI HYPOTHALAMUS v9.5] Starting {mode_label} at {now_utc.isoformat()}")
-
-    keys = load_gemini_keys()
-    print(f"[AI HYPOTHALAMUS v9.5] Loaded {len(keys)} Gemini API key(s).")
-
-    market_data = fetch_market_alpha_and_news()
-    static_bugs, code_bundle = scan_static_code_bugs()
-    trading_bugs, auto_fixes, trade_summary = audit_and_autoheal_trading_db()
-
-    prompt = build_ai_prompt(
-        market_data, static_bugs, trading_bugs, auto_fixes,
-        trade_summary, code_bundle, deep_code_audit
-    )
-    ai_json, model_used = call_gemini_json(prompt, keys)
-
-    if ai_json and isinstance(ai_json, dict):
-        macro_mode = str(ai_json.get("macro_mode") or "NORMAL").upper().strip()
-        if macro_mode not in VALID_MACRO_MODES:
-            macro_mode = "SNIPER_ONLY"
-        macro_mode = apply_hypothalamus_safety_override(macro_mode, market_data, trade_summary)
-        sentiment = str(ai_json.get("market_sentiment") or "NEUTRAL").upper().strip()
-        health_score = max(0, min(100, int(ai_json.get("health_score") or 80)))
-        headline_summary = str(ai_json.get("headline_summary") or "Market data analyzed.")
-        loss_diagnosis = str(ai_json.get("loss_diagnosis") or "No major loss anomaly.")
-        profit_directives = sanitize_profit_directives(
-            ai_json.get("profit_directives"),
-            auto_avoid_bleeders=trade_summary.get("auto_avoid_bleeders"),
-            macro_mode=macro_mode,
-        )
-        ai_code_bugs = ai_json.get("code_bugs") if isinstance(ai_json.get("code_bugs"), list) else []
-        profit_tips = ai_json.get("profit_tips") if isinstance(ai_json.get("profit_tips"), list) else []
-    else:
-        print(f"[AI HYPOTHALAMUS v9.5] Gemini unavailable ({model_used}) — deterministic Hypothalamus active.")
-        macro_mode = apply_hypothalamus_safety_override("NORMAL", market_data, trade_summary)
-        sentiment = "FEAR" if ((market_data.get("fear_greed") or {}).get("value", 50) < 30) else "NEUTRAL"
-        health_score = max(45, 95 - (len(static_bugs) * 15) - (len(trading_bugs) * 10))
-        headline_summary = f"Deterministic Hypothalamus ({macro_mode}). F&G: {market_data.get('fear_greed')}. BTC 24h: {market_data.get('btc_24h_pct')}%."
-        loss_diagnosis = f"7D Stats: {trade_summary['wins_7d']}W/{trade_summary['losses_7d']}L (WR {trade_summary['win_rate_7d']}%, PF {trade_summary['profit_factor_7d']}, Net INR {trade_summary['net_pnl_7d_inr']})."
-        profit_directives = sanitize_profit_directives(
-            None, auto_avoid_bleeders=trade_summary.get("auto_avoid_bleeders"), macro_mode=macro_mode
-        )
-        ai_code_bugs = []
-        profit_tips = ["Hypothalamus active: chronic bleeders auto-blocked and sniper filter enforced."]
-
-    all_code_bugs = list(static_bugs)
-    seen_titles = {(str(b.get("file")), str(b.get("title"))) for b in all_code_bugs}
-    for bug in ai_code_bugs:
-        if not isinstance(bug, dict):
-            continue
-        sig = (str(bug.get("file")), str(bug.get("title")))
-        if sig not in seen_titles:
-            all_code_bugs.append(bug)
-            seen_titles.add(sig)
-
-    trade_summary["profit_directives"] = profit_directives
-    valid_until = (now_utc + timedelta(hours=6)).isoformat()
-
-    report_row = {
-        "audit_type": mode_label,
-        "model_used": model_used,
-        "macro_mode": macro_mode,
-        "market_sentiment": sentiment,
-        "health_score": health_score,
-        "fear_greed_value": (market_data.get("fear_greed") or {}).get("value"),
-        "fear_greed_label": (market_data.get("fear_greed") or {}).get("label"),
-        "headline_summary": headline_summary,
-        "loss_diagnosis": loss_diagnosis,
-        "code_bugs": all_code_bugs,
-        "trading_bugs": trading_bugs,
-        "auto_fixes": auto_fixes,
-        "profit_tips": profit_tips,
-        "metrics_snapshot": trade_summary,
-        "valid_until": valid_until,
-    }
-
-    try:
-        supabase.table("ai_supervisor_reports").insert(report_row).execute()
-        print(
-            f"[AI HYPOTHALAMUS v9.5] Saved! Mode={macro_mode} | Bias={profit_directives['direction_bias']} | "
-            f"MinScore={profit_directives['min_entry_score']} | MaxOpen={profit_directives['max_open_at_risk']} | "
-            f"Scale={profit_directives['risk_scale']}x | Focus={profit_directives['focus_pairs']} | "
-            f"Avoid={profit_directives['avoid_pairs']} | Bugs={len(all_code_bugs)}+{len(trading_bugs)}"
-        )
-    except Exception as db_err:
-        print(f"[AI HYPOTHALAMUS DB ERROR] Could not save to ai_supervisor_reports: {db_err}")
-        raise
-
-
-if __name__ == "__main__":
-    run_supervisor()
+    side_stats = trade_summary.get("side_stats_7d")
